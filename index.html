@@ -1,3 +1,16 @@
+
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+
+  <title>EPICORE | هوش فوتبال</title>
+
+  <meta name="description" content="EPICORE؛ سامانه هوشمند تحلیل مسابقات فوتبال، ارزیابی بازارها و رتبه‌بندی سیگنال‌ها.">
+  <meta name="theme-color" content="#06110d">
+  <meta name="application-name" content="EPICORE">
+  <meta name="mobile-web-app-capable" content="yes">
 <!doctype html>
 <html lang="fa" dir="rtl">
 <head>
@@ -64,6 +77,21 @@
     </nav>
   </div>
   <div class="toast" id="toast" role="status"></div>
+
   <script src="script.js"></script>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js")
+          .then((registration) => {
+            console.log("EPICORE Service Worker registered:", registration.scope);
+          })
+          .catch((error) => {
+            console.error("Service Worker registration failed:", error);
+          });
+      });
+    }
+  </script>
 </body>
 </html>
