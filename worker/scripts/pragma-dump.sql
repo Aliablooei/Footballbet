@@ -1,0 +1,27 @@
+-- READ-ONLY. wrangler d1 execute epicore-db --remote --file=scripts/pragma-dump.sql --json
+SELECT 'matches' AS table_name, name, type, "notnull", pk FROM pragma_table_info('matches');
+SELECT 'teams' AS table_name, name, type, "notnull", pk FROM pragma_table_info('teams');
+SELECT 'competitions' AS table_name, name, type, "notnull", pk FROM pragma_table_info('competitions');
+SELECT 'scheduled_analysis_jobs' AS table_name, name, type, "notnull", pk FROM pragma_table_info('scheduled_analysis_jobs');
+SELECT 'analysis_runs' AS table_name, name, type, "notnull", pk FROM pragma_table_info('analysis_runs');
+SELECT 'predictions' AS table_name, name, type, "notnull", pk FROM pragma_table_info('predictions');
+SELECT 'signals' AS table_name, name, type, "notnull", pk FROM pragma_table_info('signals');
+SELECT 'match_results' AS table_name, name, type, "notnull", pk FROM pragma_table_info('match_results');
+SELECT 'signal_evaluations' AS table_name, name, type, "notnull", pk FROM pragma_table_info('signal_evaluations');
+SELECT 'model_versions' AS table_name, name, type, "notnull", pk FROM pragma_table_info('model_versions');
+SELECT 'system_settings' AS table_name, name, type, "notnull", pk FROM pragma_table_info('system_settings');
+SELECT 'audit_logs' AS table_name, name, type, "notnull", pk FROM pragma_table_info('audit_logs');
+SELECT 'api_usage_logs' AS table_name, name, type, "notnull", pk FROM pragma_table_info('api_usage_logs');
+SELECT 'data_snapshots' AS table_name, name, type, "notnull", pk FROM pragma_table_info('data_snapshots');
+SELECT 'odds_snapshots' AS table_name, name, type, "notnull", pk FROM pragma_table_info('odds_snapshots');
+SELECT 'api_quota_daily' AS table_name, name, type, "notnull", pk FROM pragma_table_info('api_quota_daily');
+SELECT 'api_quota_task_daily' AS table_name, name, type, "notnull", pk FROM pragma_table_info('api_quota_task_daily');
+SELECT 'api_cache' AS table_name, name, type, "notnull", pk FROM pragma_table_info('api_cache');
+SELECT 'competition_seasons' AS table_name, name, type, "notnull", pk FROM pragma_table_info('competition_seasons');
+SELECT 'model_calibrations' AS table_name, name, type, "notnull", pk FROM pragma_table_info('model_calibrations');
+SELECT 'signal_details' AS table_name, name, type, "notnull", pk FROM pragma_table_info('signal_details');
+SELECT 'backtest_runs' AS table_name, name, type, "notnull", pk FROM pragma_table_info('backtest_runs');
+SELECT 'match_team_stats' AS table_name, name, type, "notnull", pk FROM pragma_table_info('match_team_stats');
+SELECT 'cron_runs' AS table_name, name, type, "notnull", pk FROM pragma_table_info('cron_runs');
+SELECT 'job_locks' AS table_name, name, type, "notnull", pk FROM pragma_table_info('job_locks');
+SELECT 'rate_limits' AS table_name, name, type, "notnull", pk FROM pragma_table_info('rate_limits');

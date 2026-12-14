@@ -1,0 +1,13 @@
+{
+  "name": "epicore-worker",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-sqlite --no-warnings --test test/*.test.js",
+    "gen:migration": "node scripts/gen-migration.js",
+    "backtest": "node --experimental-sqlite --no-warnings scripts/backtest-cli.js",
+    "deploy": "wrangler deploy",
+    "test:ui": "node test/ui/ui.test.cjs"
+  }
+}

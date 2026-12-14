@@ -1,0 +1,12 @@
+{
+  "package": "EPICORE V2",
+  "version": "2.0.0",
+  "layout": {
+    "public/": "frontend (GitHub Pages) - copy CONTENTS to the repo/Pages root; edit public/config.js for the Worker URL",
+    "worker/": "Cloudflare Worker + tests + scripts",
+    "worker/migrations/": "0100 additive migration ONLY (idempotent CREATE IF NOT EXISTS)",
+    "worker/migrations_legacy/": "old V2 migrations 0001/0002 - DO NOT run on the live DB",
+    "docs/": "guides"
+  },
+  "secrets_included": false
+}

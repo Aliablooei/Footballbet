@@ -1,0 +1,46 @@
+-- Verbatim copy of the LIVE D1 schema (from sqlite_master, supplied by the owner on 2026-12-14).
+-- Used ONLY by local tests so that CHECK constraints and immutability triggers are exercised. Never applied to the live DB.
+
+CREATE TABLE analysis_runs ( id TEXT PRIMARY KEY, match_id TEXT NOT NULL REFERENCES matches(id), model_version_id TEXT REFERENCES model_versions(id), analysis_type TEXT NOT NULL CHECK(analysis_type IN ('initial','final','emergency','manual','backtest')), status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','running','completed','failed','cancelled')), started_at TEXT, completed_at TEXT, input_snapshot_json TEXT CHECK(input_snapshot_json IS NULL OR json_valid(input_snapshot_json)), output_json TEXT CHECK(output_json IS NULL OR json_valid(output_json)), error_message TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE api_usage_logs ( id TEXT PRIMARY KEY, provider TEXT NOT NULL, endpoint TEXT NOT NULL, request_hash TEXT, response_status INTEGER, cache_status TEXT, response_count INTEGER, requested_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE audit_logs ( id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, action TEXT NOT NULL, old_value_json TEXT CHECK(old_value_json IS NULL OR json_valid(old_value_json)), new_value_json TEXT CHECK(new_value_json IS NULL OR json_valid(new_value_json)), source TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE competitions ( id TEXT PRIMARY KEY, provider TEXT NOT NULL, provider_id TEXT NOT NULL, name TEXT NOT NULL, country TEXT, competition_type TEXT, tier INTEGER, coverage_status TEXT DEFAULT 'inactive', is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_id) );
+CREATE TABLE data_snapshots ( id TEXT PRIMARY KEY, match_id TEXT NOT NULL REFERENCES matches(id), data_type TEXT NOT NULL, provider TEXT NOT NULL, payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), captured_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE match_results ( id TEXT PRIMARY KEY, match_id TEXT NOT NULL REFERENCES matches(id), home_score INTEGER NOT NULL CHECK(home_score >= 0), away_score INTEGER NOT NULL CHECK(away_score >= 0), result_status TEXT, source TEXT NOT NULL, recorded_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE matches ( id TEXT PRIMARY KEY, provider TEXT NOT NULL, provider_fixture_id TEXT NOT NULL, competition_id TEXT REFERENCES competitions(id), home_team_id TEXT NOT NULL REFERENCES teams(id), away_team_id TEXT NOT NULL REFERENCES teams(id), season INTEGER, round TEXT, kickoff_at TEXT NOT NULL, status TEXT, home_score INTEGER, away_score INTEGER, venue TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, lineups_confirmed INTEGER NOT NULL DEFAULT 0, analysis_status TEXT NOT NULL DEFAULT 'waiting_lineups', analyzed_at TEXT, UNIQUE(provider, provider_fixture_id), CHECK(home_team_id <> away_team_id) );
+CREATE TABLE model_versions ( id TEXT PRIMARY KEY, version TEXT NOT NULL UNIQUE, description TEXT, configuration_json TEXT NOT NULL CHECK(json_valid(configuration_json)), status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','active','retired')), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE odds_snapshots ( id TEXT PRIMARY KEY, match_id TEXT NOT NULL REFERENCES matches(id), provider TEXT NOT NULL, bookmaker TEXT, market TEXT NOT NULL, selection TEXT NOT NULL, odds REAL NOT NULL CHECK(odds > 1), captured_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE predictions ( id TEXT PRIMARY KEY, analysis_run_id TEXT NOT NULL REFERENCES analysis_runs(id), market TEXT NOT NULL, selection TEXT NOT NULL, probability REAL NOT NULL CHECK(probability >= 0 AND probability <= 1), confidence REAL CHECK(confidence IS NULL OR (confidence >= 0 AND confidence <= 100)), fair_odds REAL CHECK(fair_odds IS NULL OR fair_odds > 1), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(analysis_run_id, market, selection) );
+CREATE TABLE scheduled_analysis_jobs ( id TEXT PRIMARY KEY, match_id TEXT NOT NULL REFERENCES matches(id), analysis_type TEXT NOT NULL CHECK( analysis_type IN ('initial','final','emergency') ), scheduled_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK( status IN ('pending','running','completed','failed','cancelled') ), idempotency_key TEXT NOT NULL UNIQUE, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, analysis_run_id TEXT REFERENCES analysis_runs(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE signal_evaluations ( id TEXT PRIMARY KEY, signal_id TEXT NOT NULL REFERENCES signals(id), status TEXT NOT NULL CHECK( status IN ('pending','won','lost','void','cancelled') ), actual_outcome TEXT, source TEXT, evaluated_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE signals ( id TEXT PRIMARY KEY, prediction_id TEXT NOT NULL UNIQUE REFERENCES predictions(id), match_id TEXT NOT NULL REFERENCES matches(id), signal_level TEXT NOT NULL CHECK(signal_level IN ('A','B')), score REAL NOT NULL CHECK(score >= 70 AND score <= 100), issued_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, CHECK( (signal_level = 'B' AND score >= 70 AND score < 85) OR (signal_level = 'A' AND score >= 85) ) );
+CREATE TABLE system_settings ( setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, description TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP );
+CREATE TABLE teams ( id TEXT PRIMARY KEY, provider TEXT NOT NULL, provider_id TEXT NOT NULL, name TEXT NOT NULL, country TEXT, logo_url TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_id) );
+CREATE INDEX idx_analysis_match ON analysis_runs(match_id, created_at);
+CREATE INDEX idx_evaluations_signal ON signal_evaluations(signal_id, evaluated_at);
+CREATE INDEX idx_jobs_due ON scheduled_analysis_jobs(status, scheduled_at);
+CREATE INDEX idx_matches_competition ON matches(competition_id);
+CREATE INDEX idx_matches_kickoff ON matches(kickoff_at);
+CREATE INDEX idx_matches_lineup_scan ON matches(lineups_confirmed,analyzed_at,kickoff_at);
+CREATE INDEX idx_matches_teams ON matches(home_team_id, away_team_id);
+CREATE INDEX idx_odds_match_market ON odds_snapshots(match_id, market, captured_at);
+CREATE INDEX idx_predictions_run ON predictions(analysis_run_id);
+CREATE INDEX idx_results_match ON match_results(match_id, recorded_at);
+CREATE INDEX idx_signals_match ON signals(match_id, issued_at);
+CREATE INDEX idx_snapshots_match_type ON data_snapshots(match_id, data_type, captured_at);
+CREATE TRIGGER immutable_api_logs_delete BEFORE DELETE ON api_usage_logs BEGIN SELECT RAISE(ABORT, 'API logs are immutable'); END;
+CREATE TRIGGER immutable_api_logs_update BEFORE UPDATE ON api_usage_logs BEGIN SELECT RAISE(ABORT, 'API logs are immutable'); END;
+CREATE TRIGGER immutable_audit_delete BEFORE DELETE ON audit_logs BEGIN SELECT RAISE(ABORT, 'Audit logs are immutable'); END;
+CREATE TRIGGER immutable_audit_update BEFORE UPDATE ON audit_logs BEGIN SELECT RAISE(ABORT, 'Audit logs are immutable'); END;
+CREATE TRIGGER immutable_data_snapshots_delete BEFORE DELETE ON data_snapshots BEGIN SELECT RAISE(ABORT, 'Historical snapshots are immutable'); END;
+CREATE TRIGGER immutable_data_snapshots_update BEFORE UPDATE ON data_snapshots BEGIN SELECT RAISE(ABORT, 'Historical snapshots are immutable'); END;
+CREATE TRIGGER immutable_evaluations_delete BEFORE DELETE ON signal_evaluations BEGIN SELECT RAISE(ABORT, 'Signal evaluations are immutable'); END;
+CREATE TRIGGER immutable_evaluations_update BEFORE UPDATE ON signal_evaluations BEGIN SELECT RAISE(ABORT, 'Signal evaluations are immutable'); END;
+CREATE TRIGGER immutable_odds_delete BEFORE DELETE ON odds_snapshots BEGIN SELECT RAISE(ABORT, 'Historical odds are immutable'); END;
+CREATE TRIGGER immutable_odds_update BEFORE UPDATE ON odds_snapshots BEGIN SELECT RAISE(ABORT, 'Historical odds are immutable'); END;
+CREATE TRIGGER immutable_predictions_delete BEFORE DELETE ON predictions BEGIN SELECT RAISE(ABORT, 'Predictions are immutable'); END;
+CREATE TRIGGER immutable_predictions_update BEFORE UPDATE ON predictions BEGIN SELECT RAISE(ABORT, 'Predictions are immutable'); END;
+CREATE TRIGGER immutable_results_delete BEFORE DELETE ON match_results BEGIN SELECT RAISE(ABORT, 'Historical results are immutable'); END;
+CREATE TRIGGER immutable_results_update BEFORE UPDATE ON match_results BEGIN SELECT RAISE(ABORT, 'Historical results are immutable'); END;
+CREATE TRIGGER immutable_signals_delete BEFORE DELETE ON signals BEGIN SELECT RAISE(ABORT, 'Signals are immutable'); END;
+CREATE TRIGGER immutable_signals_update BEFORE UPDATE ON signals BEGIN SELECT RAISE(ABORT, 'Signals are immutable'); END;

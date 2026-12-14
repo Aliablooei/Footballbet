@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="fa" dir="rtl" data-theme="green">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#04140c">
+  <meta name="description" content="EPICORE — Football match intelligence / تحلیل هوشمند مسابقات فوتبال">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./assets/icon.svg">
+  <link rel="stylesheet" href="./style.css">
+  <title>EPICORE | Football Intelligence</title>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="#/dashboard" aria-label="EPICORE"><span class="brand-mark">E</span><span><b>EPICORE</b><small data-i18n="tagline">FOOTBALL INTELLIGENCE</small></span></a>
+      <div class="top-actions">
+        <span id="connection" class="connection"><i></i><span id="connText"></span></span>
+        <button id="langBtn" class="icon-btn" type="button" aria-label="Language">EN</button>
+        <button id="themeBtn" class="icon-btn" type="button" aria-label="Theme">◐</button>
+      </div>
+    </header>
+    <noscript><p class="notice">JavaScript is required / فعال بودن جاوااسکریپت لازم است.</p></noscript>
+    <main id="app" class="main-content" aria-live="polite"></main>
+    <nav class="bottom-nav" id="nav" aria-label="Main"></nav>
+  </div>
+  <dialog id="dialog"><button class="close-dialog" id="closeDialog" type="button" aria-label="Close">×</button><div id="dialogContent"></div></dialog>
+  <script src="./config.js"></script>
+  <script src="./i18n.js"></script>
+  <script src="./script.js" defer></script>
+  <script>if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));}</script>
+</body>
+</html>

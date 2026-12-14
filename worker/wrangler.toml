@@ -1,0 +1,22 @@
+name = "epicore-api"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "epicore-db"
+database_id = "52db76c4-a892-4677-a78f-68179e94450b"
+migrations_dir = "migrations"
+
+[triggers]
+# Every 5 minutes: lineup checks run at kickoff -60/-40/-25 min, so the tick must be frequent.
+# Each tick is cheap: it makes ZERO API calls unless something is due, and all calls go through the atomic quota (80 auto / 90 total per UTC day).
+crons = ["*/5 * * * *"]
+
+[vars]
+# Both spellings are allowed because the repo owner spelling was inconsistent in the inputs. Remove the wrong one after confirming.
+ALLOWED_ORIGINS = "https://aliablooei.github.io"
+# Optional (defaults shown):
+# D1_QUERY_LIMIT = "45"     # free plan allows ~50 queries per invocation; raise on a paid plan
+# ENABLE_INJURIES = "0"     # "1" spends API quota on injuries; absences only lower lineup quality
+# Secrets (NEVER put here): API_FOOTBALL_KEY, EPICORE_ADMIN_TOKEN -> `wrangler secret put NAME`
