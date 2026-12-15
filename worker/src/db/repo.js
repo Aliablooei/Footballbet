@@ -153,6 +153,8 @@ export const listCompetitions = (db, { activeOnly = false } = {}) => all(db,
     (SELECT COUNT(*) FROM matches m WHERE m.competition_id=c.id) AS match_count
    FROM competitions c ${activeOnly ? "WHERE c.is_active=1" : ""} ORDER BY c.is_active DESC,c.tier,c.country,c.name LIMIT 1000`);
 
+export const listCompetitionsForResolution = (db) => all(db,
+  "SELECT id,provider_id,name,country FROM competitions ORDER BY is_active DESC,tier,country,name");
 export const findCompetition = (db, ref) => first(db, "SELECT id,provider_id,name,country,tier,coverage_status,is_active FROM competitions WHERE id=?1 OR (provider='" + PROVIDER + "' AND provider_id=?1)", String(ref));
 
 export async function setCompetitionState(db, id, { isActive, tier, coverageStatus }) {

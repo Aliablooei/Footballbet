@@ -27,7 +27,7 @@ export async function syncLeagues(env, db, { country, season, current = false } 
 
 /** Activates the product-scope competitions that exist in D1; reports the ones API-Football did not return yet. */
 export async function resolveDefaultCompetitions(db) {
-  const comps = await repo.listCompetitions(db);
+  const comps = await repo.listCompetitionsForResolution(db);
   const matched = [], unmatched = [];
   for (const t of TARGET_COMPETITIONS) {
     const hits = comps.filter((c) => t.name.test(c.name || "") && t.country.test(c.country || ""));
