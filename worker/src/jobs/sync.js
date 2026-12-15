@@ -10,7 +10,6 @@ export const TARGET_COMPETITIONS = [
   { label: "Serie A", name: /^serie a$/i, country: /^italy$/i, tier: 1 },
   { label: "Ligue 1", name: /^ligue 1$/i, country: /^france$/i, tier: 1 },
   { label: "Persian Gulf Pro League", name: /persian gulf pro league/i, country: /^iran$/i, tier: 2 },
-  { label: "Azadegan League", name: /azadegan/i, country: /^iran$/i, tier: 3 },
   { label: "UEFA Champions League", name: /^uefa champions league$/i, country: /^(world|europe)$/i, tier: 1 },
   { label: "UEFA Europa League", name: /^uefa europa league$/i, country: /^(world|europe)$/i, tier: 1 },
 ];
