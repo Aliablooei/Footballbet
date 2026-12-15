@@ -160,3 +160,22 @@ test("live schema: columns of EXISTING equal the verbatim live DDL; immutability
   assert.throws(() => db.exec("INSERT INTO predictions(id,analysis_run_id,market,selection,probability,fair_odds) VALUES('q','r','1X2','AWAY',0.4,1)"), /CHECK/);
   assert.throws(() => db.exec("INSERT INTO scheduled_analysis_jobs(id,match_id,analysis_type,scheduled_at,status,idempotency_key) VALUES('j','m','lineup_check','t','done','k')"), /CHECK/);
 });
+
+
+test("provider failure diagnostics: rate-limit details are returned, allow-listed and redacted; key never leaks; the call is still counted once", async () => {
+  const db = createD1();
+  const env = { API_FOOTBALL_KEY: "KEY-123456" };
+  const fetchImpl = async (_url, init) => new Response(JSON.stringify({ errors: { rateLimit: "Too many requests. Used KEY-123456", other: "x".repeat(900) }, results: 0, response: [] }),
+    { status: 429, headers: { "content-type": "application/json", "retry-after": "30", "x-ratelimit-remaining": "0", "set-cookie": "secret=1", authorization: "nope" } });
+  await assert.rejects(providerGet(env, db, "/leagues", { country: "England" }, { fetchImpl }), (e) => {
+    assert.equal(e.code, "provider_error");
+    const p = e.extra.provider;
+    assert.equal(p.http_status, 429);
+    assert.equal(p.headers["retry-after"], "30");
+    assert.equal(p.headers["set-cookie"], undefined);
+    assert.ok(p.errors.rateLimit.includes("Too many requests") && !JSON.stringify(e.extra).includes("KEY-123456"));
+    assert.ok(p.errors.other.length <= 200);
+    return true;
+  });
+  assert.equal((await quotaStatus(db)).total_used, 1);
+});

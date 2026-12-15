@@ -11,6 +11,19 @@ function hasProviderErrors(body) {
   return Array.isArray(e) ? e.length > 0 : Object.keys(e).length > 0;
 }
 
+// Diagnostics for failed provider calls: only an allow-list of response headers and the (redacted, truncated) error
+// texts. Never the request headers, so the API key can not appear here.
+const DIAG_HEADERS = ["retry-after", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "x-ratelimit-requests-limit", "x-ratelimit-requests-remaining", "content-type", "server", "cf-ray"];
+function failureDiagnostics(res, body, env) {
+  const headers = {};
+  for (const h of DIAG_HEADERS) { const v = res.headers?.get?.(h); if (v != null) headers[h] = redact(v, env).slice(0, 120); }
+  const e = body?.errors;
+  const entries = Array.isArray(e) ? e.map((v, i) => [String(i), v]) : Object.entries(e && typeof e === "object" ? e : {});
+  const errors = {};
+  for (const [k, v] of entries.slice(0, 6)) errors[redact(k, env).slice(0, 40)] = redact(typeof v === "string" ? v : JSON.stringify(v), env).slice(0, 200);
+  return { http_status: res.status, headers, errors, results: body?.results ?? null };
+}
+
 async function logUsage(db, { endpoint, hash, status, cache, count }) {
   const t = nowIso();
   try {
@@ -65,7 +78,7 @@ export async function providerGet(env, db, path, params = {}, opts = {}) {
   if (!res.ok || hasProviderErrors(body)) {
     await logUsage(db, { endpoint: path, hash, status: res.status, cache: "ERROR", count: 0 });
     const keys = body?.errors ? Object.keys(body.errors) : [];
-    throw new HttpError(502, "provider_error", `API-Football error (HTTP ${res.status}${keys.length ? `, ${keys.join(",")}` : ""})`);
+    throw new HttpError(502, "provider_error", `API-Football error (HTTP ${res.status}${keys.length ? `, ${keys.join(",")}` : ""})`, { provider: failureDiagnostics(res, body, env) });
   }
   if (ttlSec > 0) {
     await db.prepare("INSERT INTO api_cache(cache_key,endpoint,params_json,response_json,status_code,fetched_at,expires_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET response_json=excluded.response_json,status_code=excluded.status_code,fetched_at=excluded.fetched_at,expires_at=excluded.expires_at")
