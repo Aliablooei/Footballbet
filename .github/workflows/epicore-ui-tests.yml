@@ -33,7 +33,7 @@ jobs:
       run:
         working-directory: worker
     env:
-      SHOTS_DIR: ${{ runner.temp }}/epicore-ui-shots
+      SHOTS_DIR: ${{ github.workspace }}/worker/epicore-ui-shots
 
     steps:
       - name: Checkout repository
@@ -67,6 +67,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: epicore-ui-screenshots
-          path: ${{ runner.temp }}/epicore-ui-shots
+          path: ${{ github.workspace }}/worker/epicore-ui-shots
           if-no-files-found: ignore
           retention-days: 7
