@@ -43,6 +43,12 @@ jobs:
           echo "=== TASK QUOTA SCHEMA ==="
           npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "PRAGMA table_info(api_quota_task_daily);"
 
+          echo "=== DAILY QUOTA VALUES ==="
+          npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "SELECT * FROM api_quota_daily WHERE day=date('now');"
+
+          echo "=== TASK QUOTA VALUES ==="
+          npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "SELECT * FROM api_quota_task_daily WHERE day=date('now') ORDER BY task;"
+
           echo "=== TODAY USAGE SUMMARY UTC ==="
           npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "SELECT substr(requested_at,1,10) AS day,provider,endpoint,cache_status,response_status,COUNT(*) AS log_rows,SUM(COALESCE(response_count,0)) AS response_count_sum,MIN(requested_at) AS first_seen,MAX(requested_at) AS last_seen FROM api_usage_logs WHERE substr(requested_at,1,10)=date('now') GROUP BY day,provider,endpoint,cache_status,response_status ORDER BY log_rows DESC;"
 
