@@ -7,4 +7,4 @@
 - Endpointهای ادمین (Bearer): `GET /admin/status|schema-check|competitions|countries`، `POST /admin/sync-leagues|competitions|resolve-defaults|sync-fixtures|lineup-scan|run-analysis|run-cron|evaluate|backtest`.
 
 ## تست
-`npm test` (۱۵۳ تست، بدون شبکه، با D1/API جعلی). `npm run test:ui` نیازمند `npm install` + `npx playwright install chromium` (نه روی Termux). مایگریشن‌ها: `0100` منجمد، `0101` افزودنی.
+`npm test` (۱۵۴ تست، بدون شبکه، با D1/API جعلی). `npm run test:ui` نیازمند `npm install` + `npx playwright install chromium` (نه روی Termux). مایگریشن‌ها: `0100` منجمد، `0101` افزودنی.

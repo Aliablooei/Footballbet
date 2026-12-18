@@ -187,3 +187,14 @@ test("workflows: no restore workflow and no 0100 re-run workflow; backup is read
   assert.ok(!lines.some((l) => /\b(echo|printf|cat)\b/.test(l) && /\$\{?(out|CF_|CLOUDFLARE_)/.test(l.replace(/printf '%s' "\$out" \| grep -Eq/, ""))), "the bookmark and the secrets are never printed");
   assert.ok(!lines.some((l) => /set -x|printenv|\benv\s*\||\bexport\b/.test(l)), "environment is never dumped");
 });
+
+test("wrangler.toml: an EMPTY [previews] block exists (Workers Builds branch builds) and never carries the production D1 / vars / triggers", () => {
+  const t = R("../wrangler.toml");
+  const m = t.match(/^\[previews\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m);
+  assert.ok(m, "[previews] block present");
+  const body = m[1].split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  assert.deepEqual(body, [], "the previews block is empty: no D1, vars, secrets or triggers");
+  assert.equal((t.match(/52db76c4-a892-4677-a78f-68179e94450b/g) || []).length, 1, "the production database id appears exactly once (top-level binding)");
+  assert.match(t, /^name = "epicore-api"/m); assert.match(t, /^database_id = "52db76c4-a892-4677-a78f-68179e94450b"/m);
+  assert.match(t, /crons = \["\*\/5 \* \* \* \*"\]/);
+});
