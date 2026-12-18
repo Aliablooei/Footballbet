@@ -1,5 +1,5 @@
 import { HttpError, nowIso, sha256Hex, redact, scrub } from "./util.js";
-import { reserveQuota, taskHasBudget } from "./quota.js";
+import { reserveQuotaDetailed } from "./quota.js";
 import { parseLeagues, parseFixtures, parseLineups, parseOdds, parseStatistics, parseInjuries } from "./parsers.js";
 
 export const PROVIDER = "api-football";
@@ -81,11 +81,13 @@ export async function providerGet(env, db, path, params = {}, opts = {}) {
   // Cache hits above stay allowed (they cost no API request). Nothing is reserved or logged for a skipped call.
   if (breaker?.tripped) throw new HttpError(429, "provider_rate_limited", "Skipped: API-Football rate-limited an earlier request in this run", { skipped: true, tripped_at: breaker.tripped.at });
   if (!env.API_FOOTBALL_KEY) throw new HttpError(503, "provider_not_configured", "API_FOOTBALL_KEY secret is missing");
-  if (kind === "auto" && task && !(await taskHasBudget(db, task))) {
-    await logUsage(db, { endpoint: path, hash, status: 0, cache: "TASK_BUDGET_BLOCKED", count: 0 });
-    throw new HttpError(429, "task_budget_exhausted", `Daily soft budget for task '${task}' is used up`);
-  }
-  if (!(await reserveQuota(db, { kind, task }))) {
+  // One atomic reservation: the task's soft budget (automatic calls only) and the hard auto/total caps. A refusal reserves nothing.
+  const q = await reserveQuotaDetailed(db, { kind, task });
+  if (!q.granted) {
+    if (q.reason === "task_budget") {
+      await logUsage(db, { endpoint: path, hash, status: 0, cache: "TASK_BUDGET_BLOCKED", count: 0 });
+      throw new HttpError(429, "task_budget_exhausted", `Daily soft budget for task '${task}' is used up`);
+    }
     await logUsage(db, { endpoint: path, hash, status: 0, cache: "QUOTA_BLOCKED", count: 0 });
     throw new HttpError(429, "quota_exhausted", "Daily API-Football quota is exhausted");
   }

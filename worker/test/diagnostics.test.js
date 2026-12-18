@@ -187,7 +187,7 @@ test("8) provider_rate_limited, provider_error and plan errors are told apart (c
 
 test("9) API limits are NOT raised; with the failure backoff a failing sync no longer burns its budget every 5 minutes", async () => {
   assert.deepEqual(LIMITS, { auto: 80, total: 90 });
-  assert.deepEqual(TASK_BUDGET, { sync: 12, lineups: 30, analysis: 22, results: 10, stats: 6 });
+  assert.deepEqual(TASK_BUDGET, { sync: 16, lineups: 30, analysis: 22, results: 10, stats: 2 });
   assert.equal(Object.values(TASK_BUDGET).reduce((a, b) => a + b, 0), 80);
   const { db, api, env } = await setup();
   api.failAll = { status: 200, errors: { plan: "Free plans do not have access to this season" } };
@@ -196,7 +196,7 @@ test("9) API limits are NOT raised; with the failure backoff a failing sync no l
   const st = await quotaStatus(db);
   // 2 competitions, plan error => each is tried ONCE and then parked for 24 h (before the backoff: 11 requests in 25 ticks).
   assert.equal(api.count("/fixtures?"), 2, "failed provider calls are tried once per competition, then parked");
-  assert.ok(st.by_task.sync <= 12 && st.auto_used <= 80 && st.total_used <= 90);
+  assert.ok(st.by_task.sync <= 16 && st.auto_used <= 80 && st.total_used <= 90);
 });
 
 test("10) other scheduler behaviour is unchanged: non-provider errors keep the plain shape, a healthy tick has no errors and no provider block", async () => {

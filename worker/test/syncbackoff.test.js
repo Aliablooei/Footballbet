@@ -181,7 +181,7 @@ test("10) stored state is safe and small; limits unchanged; no migration needed 
   for (const secret of [KEY, TOKEN, "abcdef1234567890XYZ"]) assert.ok(!raw[0].setting_value.includes(secret));
   assert.ok(!/set-cookie|authorization/i.test(raw[0].setting_value));
   assert.deepEqual(LIMITS, { auto: 80, total: 90 });
-  assert.deepEqual(TASK_BUDGET, { sync: 12, lineups: 30, analysis: 22, results: 10, stats: 6 });
+  assert.deepEqual(TASK_BUDGET, { sync: 16, lineups: 30, analysis: 22, results: 10, stats: 2 });
   const migs = fs.readdirSync(new URL("../migrations/", import.meta.url)).filter((f) => f.endsWith(".sql")).sort();
   assert.deepEqual(migs, ["0100_epicore_v2_additive_tables.sql", "0101_epicore_v2_stats_attempts.sql"], "no new migration");
   // the public API does not expose it
