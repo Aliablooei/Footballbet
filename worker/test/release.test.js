@@ -172,7 +172,7 @@ test("release config: Worker name/binding/cron/CORS, frontend API URL, PWA, serv
 test("workflows: no restore workflow and no 0100 re-run workflow; backup is read-only and hides the bookmark; account id comes from a repository variable", () => {
   const dir = new URL("../../.github/workflows/", import.meta.url);
   const files = readdirSync(dir).sort();
-  assert.deepEqual(files, ["epicore-d1-backup.yml", "epicore-migration-0101.yml", "epicore-pages.yml", "epicore-ui-tests.yml"]);
+  assert.deepEqual(files, ["epicore-d1-backup.yml", "epicore-d1-readonly-diagnostics.yml", "epicore-migration-0101.yml", "epicore-pages.yml", "epicore-ui-tests.yml"]);
   const all = files.map((f) => [f, R("../../.github/workflows/" + f)]);
   for (const [f, y] of all) {
     assert.ok(!/time-travel\s+restore|d1\s+execute[^\n]*0100_|0100_epicore/i.test(y), `${f}: no restore and no 0100 execution`);
