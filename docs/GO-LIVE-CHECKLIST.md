@@ -67,7 +67,7 @@ adm $W/admin/schema-check | python3 -c 'import sys,json; d=json.load(sys.stdin);
 cd ~/footballbet && git status --short        # باید فقط تغییرات این بسته باشد
 git stash                                     # اگر تغییرات محلی قدیمی دارید (مثلاً اسکریپت patch قبلی)
 # محتوای ZIP را روی پوشه جایگزین کنید، سپس:
-cd worker && npm test                         # انتظار: ۱۳۹ تست (یا بیشتر) و fail 0
+cd worker && npm test                         # انتظار: ۱۵۳ تست (یا بیشتر) و fail 0
 cd .. && git add -A && git commit -m "EPICORE V2 final release" && git push origin main
 ```
 خروجی موفق: در Cloudflare → Workers & Pages → epicore-api → Deployments یک Deployment/Build جدید با وضعیت Success. **خطا:** لاگ Build را ببینید؛ اگر ناموفق بود Worker قبلی فعال می‌ماند (بخش ۱۹). 
