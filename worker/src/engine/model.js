@@ -4,18 +4,24 @@ import { estimateRates, RATING_CFG } from "./ratings.js";
 import { corners as cornersModel, DEFAULT_CORNER_LINES } from "./corners.js";
 import { applyBinary, applyMulti } from "./calibration.js";
 import * as S from "./scoring.js";
+import { VALUE_CFG, evaluateValueBet } from "./value.js";
 
 export const MODEL_VERSION_ID = "epicore-poisson-1.0.0";
 export const MODEL_CONFIG = {
   id: MODEL_VERSION_ID,
   description: "Independent Poisson goals model with venue-normalised shrunk team strengths, dedicated negative-binomial corners model, temperature calibration and multi-factor signal score.",
   ratings: RATING_CFG,
+  // Corner probabilities are published for information only: there is no backtest on real historical corner data,
+  // so corner SIGNALS and corner VALUE BETS are disabled until one exists (set true only after such a validation).
+  cornerMarketValidated: false,
   minHistoryForPredictions: 5,
   minHistoryForSignal: 10,
   minFairOddsForSignal: 1.15,
   stabilityShift: 0.10,
+  valueBet: VALUE_CFG,
   weights: S.WEIGHTS,
   thresholds: { signal: S.SIGNAL_THRESHOLD, levelA: S.LEVEL_A },
+  concepts: "Prediction = model probability; Signal = statistical quality (score, no odds needed); Value Bet = EV = p x REAL market odds - 1 >= valueBet.minEdge with sane odds/margin. Independent.",
   absenceTreatment: "Absences reduce lineup quality (uncertainty); they do NOT shift expected goals (no validated player-impact model).",
 };
 
@@ -117,6 +123,7 @@ export function analyzeMatch(input, cfg = MODEL_CONFIG) {
   if (limited) flags.push(`limited_sample:${nHome}/${nAway}`);
   for (const g of ["1X2", "TOTAL_GOALS", "BTTS"]) if (!cal[g]?.fitted) flags.push(`uncalibrated:${g}`);
   if (corners.available && !cal.TOTAL_CORNERS?.fitted) flags.push("uncalibrated:TOTAL_CORNERS");
+  if (corners.available && !cfg.cornerMarketValidated) flags.push("corners_not_validated");
   if (!(input.odds || []).length) flags.push("no_market_odds");
 
   const predictions = items.map((it) => {
@@ -140,16 +147,23 @@ export function analyzeMatch(input, cfg = MODEL_CONFIG) {
     if (Math.min(nHome, nAway) < cfg.minHistoryForSignal) reasons.push("history_below_minimum");
     if (fairOdds < cfg.minFairOddsForSignal) reasons.push("fair_odds_too_low");
     if (it.market === "TOTAL_CORNERS" && it.lineSource !== "provider") reasons.push("corner_line_not_from_provider");
+    if (it.market === "TOTAL_CORNERS" && !cfg.cornerMarketValidated) reasons.push("corner_market_not_validated");
     return {
       market: it.market, selection: it.selection, line: it.line, lineSource: it.lineSource ?? null,
       probabilityRaw: round(it.raw, 6), probability: round(it.p, 6), fairOdds: round(fairOdds, 4), confidence,
       score, level, components,
       marketOdds: mo ? round(mo.odds, 3) : null, bookmakers: mo?.bookmakers ?? 0,
-      edge: mo ? round(it.p * mo.odds - 1, 4) : null,
+      edge: null, // filled below from the validated value-bet EV (null unless a valid complete bookmaker market exists)
+      valueBet: (() => {
+        const vb = evaluateValueBet(it.p, input.odds, it.market, it.selection, { ...VALUE_CFG, ...(cfg.valueBet || {}) }, input.asOf ?? null);
+        if (it.market === "TOTAL_CORNERS" && !cfg.cornerMarketValidated) { vb.blockedBy.push("corner_market_not_validated"); vb.isValue = false; }
+        return vb;
+      })(),
       signal: level != null && reasons.length === 0,
       signalBlockedBy: level != null ? reasons : [],
     };
   });
+  for (const p of predictions) p.edge = p.valueBet.ev;
   predictions.sort((a, b) => b.score - a.score);
   return {
     ok: true, modelVersion: cfg.id,

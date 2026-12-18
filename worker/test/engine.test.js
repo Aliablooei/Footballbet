@@ -198,7 +198,7 @@ test("model: market odds are used only for comparison (edge), never change the p
   const h0 = without.predictions.find((p) => p.market === "1X2" && p.selection === "HOME"), h1 = withOdds.predictions.find((p) => p.market === "1X2" && p.selection === "HOME");
   assert.equal(h0.probability, h1.probability);
   assert.equal(h1.marketOdds, 1.5);
-  close(h1.edge, h1.probability * 1.5 - 1, 1e-3);
+  assert.equal(h1.edge, null, "edge/EV only exists when a complete, fresh bookmaker market validates it");
   assert.equal(h0.marketOdds, null);
   assert.ok(without.flags.includes("no_market_odds") && !withOdds.flags.includes("no_market_odds"));
 });

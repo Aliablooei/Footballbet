@@ -5,3 +5,15 @@ node_modules/
 .dev.vars
 .wrangler/
 .DS_Store
+
+# Local production backups and credentials
+epicore-db-backup-*.sql
+epicore-db-backup-*.sql.gz
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+.epicore_token
+*.token
+.secrets/

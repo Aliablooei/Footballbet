@@ -2,7 +2,8 @@
 const assert = require("node:assert/strict");
 const { mkdirSync } = require("node:fs");
 const { chromium } = require("playwright");
-const SHOTS = process.env.SHOTS_DIR || "/tmp/claude-0/-home-claude/adce1cbc-f88b-5168-ac02-772e3e3cbd0c/scratchpad/shots";
+const SHOTS = process.env.SHOTS_DIR || require("path").join(require("os").tmpdir(), "epicore-ui-shots");
+require("fs").mkdirSync(SHOTS, { recursive: true });
 mkdirSync(SHOTS, { recursive: true });
 let passed = 0;
 const ok = (name) => { passed++; console.log("ok -", name); };
@@ -68,14 +69,15 @@ const ok = (name) => { passed++; console.log("ok -", name); };
     await page.locator(".signal-card").first().click();
     await page.waitForSelector("#dialog[open] .pred-row", { timeout: 6000 });
     const d = await page.textContent("#dialogContent");
-    assert.match(d, /Predictions/); assert.match(d, /xG/); assert.match(d, /epicore-poisson-1\.0\.0/);
+    assert.match(d, /Predictions/); assert.match(d, /Value Bet|Not a value bet|No market odds/); assert.match(d, /xG/); assert.match(d, /epicore-poisson-1\.0\.0/);
     await page.screenshot({ path: `${SHOTS}/detail-en.png` });
     await page.click("#closeDialog"); assert.equal(await page.locator("#dialog[open]").count(), 0);
     ok("match detail dialog shows real analysis (xG, predictions, model version)");
 
     // all other views render without errors
-    for (const v of ["matches", "leagues", "ranking", "history", "performance", "rules"]) { await go("#/" + v); assert.ok((await page.textContent("#app")).length > 20, v); await overflow(v); }
+    for (const v of ["matches", "leagues", "ranking", "valuebets", "history", "performance", "rules"]) { await go("#/" + v); assert.ok((await page.textContent("#app")).length > 20, v); await overflow(v); }
     await go("#/performance"); assert.match(await page.textContent("#app"), /No settled predictions|Small sample|Reliable/);
+    await go("#/valuebets"); assert.match(await page.textContent("#app"), /Value Bet/); await go("#/performance"); assert.match(await page.textContent("#app"), /Value bet performance/);
     await go("#/rules"); assert.match(await page.textContent("#app"), /70/); assert.match(await page.textContent("#app"), /85|84/);
     await go("#/leagues"); assert.match(await page.textContent("#app"), /Premier League/);
     await go("#/matches"); await page.waitForSelector(".match-card");
@@ -118,7 +120,7 @@ const ok = (name) => { passed++; console.log("ok -", name); };
 
     // desktop layout screenshot (fa, green)
     const dctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "fa-IR", timezoneId: "Asia/Tehran" });
-    const dp = await dctx.newPage(); await dp.goto(app.url + "/#/signals"); await dp.waitForSelector(".signal-card"); await dp.screenshot({ path: `${SHOTS}/signals-desktop-fa.png` }); await dctx.close();
+    const dp = await dctx.newPage(); await dp.goto(app.url + "/#/signals"); await dp.waitForSelector(".signal-card"); await dp.screenshot({ path: `${SHOTS}/signals-desktop-fa.png` }); for (const h of ["#/", "#/matches", "#/performance"]) { await dp.goto(app.url + "/" + h); await dp.waitForTimeout(300); assert.equal(await dp.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "desktop overflow on " + h); } ok("desktop 1280px: signals/matches/performance render without horizontal overflow"); await dctx.close();
 
     assert.deepEqual(errors, [], "no console/page errors: " + errors.join(" | "));
     ok("no console or page errors during the whole session");

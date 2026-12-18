@@ -4,6 +4,15 @@ import { analyzeMatch, MODEL_CONFIG, MODEL_VERSION_ID } from "../engine/model.js
 import { leagueBaseline } from "../engine/ratings.js";
 import { marketHistory } from "../engine/outcome.js";
 import { HttpError, nowIso } from "../lib/util.js";
+import { VALUE_CFG } from "../engine/value.js";
+
+/** Value-bet thresholds are configurable (env VALUE_MIN_EDGE, VALUE_MAX_OVERROUND); everything else keeps the model defaults. */
+export function valueConfig(env = {}) {
+  const vb = { ...VALUE_CFG };
+  const e = Number(env.VALUE_MIN_EDGE); if (env.VALUE_MIN_EDGE != null && env.VALUE_MIN_EDGE !== "" && Number.isFinite(e) && e > 0 && e < 1) vb.minEdge = e;
+  const o = Number(env.VALUE_MAX_OVERROUND); if (env.VALUE_MAX_OVERROUND != null && env.VALUE_MAX_OVERROUND !== "" && Number.isFinite(o) && o >= 1 && o < 1.5) vb.maxOverround = o;
+  return { ...MODEL_CONFIG, valueBet: vb };
+}
 
 const MAX_BOOKMAKERS = 5;
 const MAX_ANALYSIS_ATTEMPTS = 3;
@@ -19,7 +28,7 @@ function limitBookmakers(rows) {
  * official lineups confirmed, analyzed_at NULL, kickoff not passed, status not started.
  * Idempotent: a second call (or a concurrent one) returns {skipped} and never writes anything.
  */
-export async function analyzeOne(env, db, matchId, { kind = "auto", fetchImpl, now = nowIso() } = {}) {
+export async function analyzeOne(env, db, matchId, { kind = "auto", fetchImpl, now = nowIso(), breaker = null } = {}) {
   const match = await repo.getMatch(db, matchId);
   if (!match) throw new HttpError(404, "match_not_found", "Match not found");
   if (match.analyzed_at) return { skipped: "already_analyzed" };
@@ -33,18 +42,19 @@ export async function analyzeOne(env, db, matchId, { kind = "auto", fetchImpl, n
   const startedAt = nowIso();
   try {
     await repo.ensureModelVersion(db, MODEL_CONFIG);
-    const provider = createProvider(env, db, { kind, fetchImpl });
+    const provider = createProvider(env, db, { kind, fetchImpl, breaker });
     const flags = [];
 
     // Odds are optional: a failure or exhausted quota must never block the independent model.
     let odds = { capturedAt: null, rows: [] };
     try {
       const rows = limitBookmakers(await provider.odds(match.provider_fixture_id));
-      if (rows.length) { const at = nowIso(); await repo.saveOdds(db, match.id, rows, at); odds = { capturedAt: at, rows }; }
+      if (rows.length) { const at = nowIso(); await repo.saveOdds(db, match.id, rows, at); odds = { capturedAt: at, rows: rows.map((r) => ({ ...r, capturedAt: at })) }; }
     } catch (e) { flags.push(`odds_unavailable:${e.code || "error"}`); }
 
     let absences = 0;
-    if (env.ENABLE_INJURIES === "1") try {
+    if (env.ENABLE_INJURIES === "1" && breaker?.tripped) flags.push("absences_unknown:provider_rate_limited");
+    else if (env.ENABLE_INJURIES === "1") try {
       const inj = await provider.injuries(match.provider_fixture_id);
       const count = (pid) => inj.filter((i) => i.teamProviderId === String(pid) && /missing/i.test(i.type || "")).length;
       absences = Math.max(count(match.home_pid), count(match.away_pid));
@@ -62,10 +72,10 @@ export async function analyzeOne(env, db, matchId, { kind = "auto", fetchImpl, n
     ]);
     const input = {
       homeHist, awayHist, baseline: leagueBaseline(baseRows), tier: match.tier,
-      lineup: { confirmed: true, absences }, calibration, history: marketHistory(outcomes), odds: odds.rows,
+      asOf: odds.capturedAt ?? now, lineup: { confirmed: true, absences }, calibration, history: marketHistory(outcomes), odds: odds.rows,
       cornerHist: homeC.length || awayC.length ? { home: homeC, away: awayC } : null,
     };
-    const result = analyzeMatch(input);
+    const result = analyzeMatch(input, valueConfig(env));
     if (!result.ok) {
       await repo.recordAnalysisFailure(db, match, MODEL_VERSION_ID, `${result.reason} (${result.nHome}/${result.nAway} < ${result.minRequired})`, repo.ST.FAILED);
       return { failed: result.reason, nHome: result.nHome, nAway: result.nAway };

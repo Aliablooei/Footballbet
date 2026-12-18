@@ -25,3 +25,4 @@ SELECT 'match_team_stats' AS table_name, name, type, "notnull", pk FROM pragma_t
 SELECT 'cron_runs' AS table_name, name, type, "notnull", pk FROM pragma_table_info('cron_runs');
 SELECT 'job_locks' AS table_name, name, type, "notnull", pk FROM pragma_table_info('job_locks');
 SELECT 'rate_limits' AS table_name, name, type, "notnull", pk FROM pragma_table_info('rate_limits');
+SELECT 'match_stats_attempts' AS table_name, name, type, "notnull", pk FROM pragma_table_info('match_stats_attempts');

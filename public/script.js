@@ -112,6 +112,13 @@
     return { from: "2000-01-01T00:00:00.000Z" };
   }
 
+  /** Value Bet (EV against REAL market odds) is shown separately from the Signal (statistical quality). */
+  function valueChip(vb) {
+    if (!vb) return h("small", { class: "muted", text: t("vb_none") });
+    if (vb.isValue) return chip(`${t("value_bet")} · ${t("ev")} ${vb.ev >= 0 ? "+" : ""}${pct(vb.ev)}`, "ok");
+    const why = (vb.blockedBy || [])[0];
+    return h("small", { class: "muted", text: `${t("vb_not")}${why ? " — " + (t("vb_" + why) === "vb_" + why ? why : t("vb_" + why)) : ""}` });
+  }
   function signalCard(s) {
     const probability = s.probability, flags = parseJson(s.flags_json);
     const line = h("article", { class: "signal-card", tabindex: "0", role: "button", onclick: () => openMatch(s.match_id), onkeydown: (e) => { if (e.key === "Enter") openMatch(s.match_id); } },
@@ -123,7 +130,7 @@
       h("div", { class: "sc-grid" },
         kv(t("probability"), pct(probability)), kv(t("fair_odds"), odds(s.fair_odds)),
         kv(t("market_odds"), s.market_odds != null ? odds(s.market_odds) : h("small", { text: t("no_odds") })),
-        kv(t("confidence"), pct(s.confidence)), kv(t("lineup"), chip(s.lineups_confirmed ? t("lineup_ok") : t("lineup_wait"), s.lineups_confirmed ? "ok" : "wait")),
+        kv(t("value_bet"), valueChip(s.value_bet)), kv(t("confidence"), pct(s.confidence)), kv(t("lineup"), chip(s.lineups_confirmed ? t("lineup_ok") : t("lineup_wait"), s.lineups_confirmed ? "ok" : "wait")),
         kv(t("updated"), h("small", { text: dt(s.issued_at) }))),
       h("div", { class: "sc-foot" }, evalChip(s.eval_status), s.eval_status && s.actual_outcome ? h("small", { text: s.actual_outcome }) : null, s.model_version_id ? h("small", { class: "muted", text: `${t("model")}: ${s.model_version_id}` }) : null, flags && flags.line ? h("small", { class: "muted", text: `· ${flags.line}` }) : null));
     return line;
@@ -163,7 +170,7 @@
           return h("div", { class: "pred-row" + (p.signal_level ? " has-signal" : "") },
             h("div", { class: "pred-main" }, h("span", { text: selectionLabel(p.market, p.selection) }), h("b", { text: pct(p.probability) })),
             bar(p.probability),
-            h("div", { class: "pred-sub" }, h("small", { text: `${t("fair_odds")}: ${odds(p.fair_odds)}` }), p.market_odds != null ? h("small", { text: `${t("market_odds")}: ${odds(p.market_odds)} (${t("edge")}: ${pct(p.edge)})` }) : null, p.signal_level ? [levelBadge(p.signal_level), h("small", { text: `${t("score")}: ${num(p.score, 1)}` })] : null),
+            h("div", { class: "pred-sub" }, h("small", { text: `${t("fair_odds")}: ${odds(p.fair_odds)}` }), p.value_bet?.marketOdds != null ? h("small", { text: `${t("market_odds")}: ${odds(p.value_bet.marketOdds)}` }) : null, valueChip(p.value_bet), p.signal_level ? [levelBadge(p.signal_level), h("small", { text: `${t("score")}: ${num(p.score, 1)}` })] : null),
             comps ? h("details", {}, h("summary", { text: t("d_components") }), Object.entries(comps).map(([k, v]) => h("div", { class: "comp" }, h("span", { text: t("c_" + k) }), bar(v), h("small", { text: num(v, 2) })))) : null);
         })));
       }
@@ -197,7 +204,7 @@
       clear(list).append(spinner());
       try {
         const data = await api(endpoint + qs(params()));
-        const rows = data.signals || data.matches || [];
+        const rows = data.signals || data.matches || data.value_bets || [];
         clear(list);
         if (extra) list.append(...[].concat(extra(rows) || []));
         if (!rows.length) list.append(empty(emptyKey)); else list.append(...rows.map(render));
@@ -213,6 +220,12 @@
     filters: { country: true, league: true, range: true },
     params: () => ({ ...rangeParams(), competition: S.filters.competition, country: S.filters.country, q: S.filters.q, limit: 200 }) });
   const viewRanking = (root) => listView(root, { titleKey: "sec_ranking", eyebrow: "RANKING", endpoint: "/api/ranking", emptyKey: "empty_signals", render: (s, i) => h("div", { class: "rank-row" }, h("span", { class: "rank-n", text: num(i + 1) }), signalCard(s)), filters: { search: false }, params: () => ({}) });
+  const valueBetCard = (v) => h("article", { class: "signal-card", tabindex: "0", role: "button", onclick: () => openMatch(v.match_id), onkeydown: (e) => { if (e.key === "Enter") openMatch(v.match_id); } },
+    h("div", { class: "sc-top" }, h("div", { class: "teams-row" }, h("b", { text: v.home_name || "—" }), h("span", { class: "vs", text: "VS" }), h("b", { text: v.away_name || "—" })), h("div", { class: "sc-score" }, valueChip(v.value_bet), v.signal ? levelBadge(v.signal_level) : h("small", { class: "muted", text: t("vb_no_signal") }))),
+    h("div", { class: "match-meta", text: `${v.competition_name || ""} · ${dt(v.kickoff_at)}` }),
+    h("div", { class: "sc-pick" }, h("span", { class: "eyebrow", text: marketName(v.market) }), h("b", { text: selectionLabel(v.market, v.selection) })),
+    h("div", { class: "sc-grid" }, kv(t("probability"), pct(v.probability)), kv(t("fair_odds"), odds(v.fair_odds)), kv(t("market_odds"), odds(v.value_bet.marketOdds)), kv(t("ev"), pct(v.value_bet.ev)), kv(t("vb_overround"), num(v.value_bet.overround, 3)), kv(t("vb_books"), num(v.value_bet.bookmakers))));
+  const viewValueBets = (root) => listView(root, { titleKey: "sec_valuebets", eyebrow: "VALUE BETS", endpoint: "/api/value-bets", emptyKey: "empty_vb", render: valueBetCard, filters: { search: false }, params: () => ({}) });
   const viewHistory = (root) => listView(root, { titleKey: "sec_history", eyebrow: "HISTORY", endpoint: "/api/signals/history", emptyKey: "empty_signals", render: signalCard,
     filters: { market: true, level: true, league: true, search: false },
     params: () => ({ market: S.filters.market, level: S.filters.level, competition: S.filters.competition, limit: 200 }),
@@ -244,12 +257,17 @@
       if (!live.evaluatedPredictions) box.append(empty("p_none"));
       for (const [m, v] of Object.entries(live.markets)) box.append(h("article", { class: "perf-card" }, h("div", { class: "perf-h" }, h("b", { text: marketName(m) }), chip(v.reliable ? t("p_reliable") : t("p_unreliable"), v.reliable ? "ok" : "wait")), h("div", { class: "kv-grid" }, kv(t("p_n"), num(v.n)), kv(t("p_brier"), num(v.brier, 4)), kv(t("p_logloss"), num(v.logLoss, 4)), kv(t("p_acc"), pct(v.accuracy))), h("small", { class: "muted", text: t("p_bins") }), calibrationChart(v.calibrationBins)));
       box.append(h("h3", { text: t("p_level_perf") }), h("div", { class: "kv-grid" }, ["A", "B"].map((l) => { const x = live.signals[l]; return h("article", { class: "perf-card" }, levelBadge(l), h("div", { class: "kv-grid" }, kv(t("p_n"), num(x.n)), kv(t("p_hit"), x.hitRate == null ? t("none") : pct(x.hitRate)), kv(t("p_roi"), x.roi?.value == null ? t("none") : pct(x.roi.value)), kv(t("p_clv"), t("none"))), chip(x.reliable ? t("p_reliable") : t("p_unreliable"), x.reliable ? "ok" : "wait")); })));
+      const vb = d.valueBets;
+      box.append(h("h3", { text: t("p_vb_title") }));
+      if (!vb || !vb.bets) box.append(empty("p_vb_none"));
+      else box.append(h("article", { class: "perf-card" }, h("div", { class: "kv-grid" }, kv(t("p_vb_bets"), num(vb.bets)), kv(t("p_hit"), pct(vb.hitRate)), kv(t("p_roi"), pct(vb.roi)), kv(t("p_vb_dd"), num(vb.maxDrawdown, 2)), kv(t("p_clv"), t("none"))), chip(vb.reliable ? t("p_reliable") : t("p_unreliable"), vb.reliable ? "ok" : "wait"), h("small", { class: "muted", text: vb.note || "" })));
       box.append(h("h3", { text: t("p_backtest") }));
       if (!d.backtest) box.append(empty("p_bt_none"));
       else {
         const r = d.backtest.metrics;
         box.append(h("article", { class: "perf-card" }, h("div", { class: "perf-h" }, chip(d.backtest.reliable ? t("p_reliable") : t("p_unreliable"), d.backtest.reliable ? "ok" : "wait"), h("small", { text: dt(d.backtest.created_at) })), h("small", { class: "muted", text: r.message || "" }),
           h("div", { class: "kv-grid" }, kv(t("d_sample"), `${num(r.split?.train?.n)} / ${num(r.split?.validation?.n)} / ${num(r.split?.test?.n)}`)),
+          h("small", { class: "muted", text: t("bt_train_note") }),
           ["1X2", "TOTAL_GOALS", "BTTS"].map((m) => { const c = r.metrics?.calibrated?.[m]; return c ? h("div", { class: "kv-grid" }, h("b", { text: marketName(m) }), kv(t("p_brier"), num(c.brier, 4)), kv(t("p_logloss"), num(c.logLoss, 4)), kv(t("p_acc"), pct(c.accuracy))) : null; }),
           h("ul", { class: "flags" }, (r.caveats || []).map((c) => h("li", { text: c })))));
       }
@@ -263,7 +281,7 @@
       const w = meta.model.weights;
       root.append(h("h3", { text: t("rules_thresholds") }), h("div", { class: "kv-grid" }, kv("B", `${num(meta.model.thresholds.signal)} – ${num(meta.model.thresholds.levelA - 1)}`), kv("A", `${num(meta.model.thresholds.levelA)} – ${num(100)}`), kv("<", num(meta.model.thresholds.signal) + " → " + t("no_signal"))),
         h("h3", { text: t("rules_weights") }), h("div", { class: "factor-grid" }, Object.entries(w).map(([k, v]) => h("div", {}, h("b", { text: `${num(v * 100)}${ps()}` }), h("span", { text: t("c_" + k) })))),
-        h("h3", { text: t("rules_policy") }), h("ul", { class: "flags" }, ["rules_p1", "rules_p2", "rules_p3", "rules_p4", "rules_abs"].map((k) => h("li", { text: t(k) }))), h("p", { class: "detail-muted", text: `${t("model")}: ${meta.model.id}` }), h("p", { class: "disclaimer", text: t("disclaimer") }));
+        h("h3", { text: t("rules_policy") }), h("ul", { class: "flags" }, ["rules_p1", "rules_p2", "rules_p3", "rules_p4", "rules_p5", "rules_abs"].map((k) => h("li", { text: t(k) }))), h("p", { class: "detail-muted", text: `${t("model")}: ${meta.model.id}` }), h("p", { class: "disclaimer", text: t("disclaimer") }));
     } catch (e) { root.append(errorBox(e)); }
   }
 
@@ -335,8 +353,8 @@
 
   // ------------------------------------------------------------------ chrome: nav, router, theme, language
   const NAV = [["dashboard", "⌂", "nav_dashboard"], ["signals", "◈", "nav_signals"], ["matches", "◫", "nav_matches"], ["performance", "▥", "nav_performance"]];
-  const MORE = [["leagues", "more_leagues"], ["ranking", "more_ranking"], ["history", "more_history"], ["rules", "more_rules"], ["admin", "more_admin"]];
-  const VIEWS = { dashboard: viewDashboard, signals: viewSignals, matches: viewMatches, leagues: viewLeagues, ranking: viewRanking, history: viewHistory, performance: viewPerformance, rules: viewRules, admin: viewAdmin };
+  const MORE = [["leagues", "more_leagues"], ["ranking", "more_ranking"], ["valuebets", "more_valuebets"], ["history", "more_history"], ["rules", "more_rules"], ["admin", "more_admin"]];
+  const VIEWS = { dashboard: viewDashboard, signals: viewSignals, matches: viewMatches, leagues: viewLeagues, ranking: viewRanking, valuebets: viewValueBets, history: viewHistory, performance: viewPerformance, rules: viewRules, admin: viewAdmin };
 
   function renderNav() {
     const nav = clear($("nav"));

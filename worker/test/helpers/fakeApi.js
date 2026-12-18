@@ -13,14 +13,22 @@ export function makeFakeApi(state = {}) {
     calls: [], keys: new Set(),
     leagues: state.leagues ?? [{ league: { id: 39, name: "Premier League", type: "League" }, country: { name: "England" }, seasons: [{ year: 2026, current: true }] }],
     fixtures: state.fixtures ?? [], lineups: new Map(), odds: new Map(), stats: new Map(), injuries: new Map(),
-    failNext: null,
+    failNext: null, failAll: null,
     fetchImpl: async (url, opts = {}) => {
       const u = new URL(url);
       api.keys.add(opts.headers?.["x-apisports-key"]);
       const p = u.pathname, q = Object.fromEntries(u.searchParams);
       api.calls.push(p + (u.search || ""));
       const ok = (response) => new Response(JSON.stringify({ get: p, errors: [], results: response.length, response }), { status: 200 });
-      if (api.failNext) { const f = api.failNext; api.failNext = null; return new Response(JSON.stringify({ errors: f }), { status: 200 }); }
+      // Failure injection. Legacy form: failNext = { token: "message" } -> HTTP 200 + errors body.
+      // Spec form: { status, errors, body, headers }. failNext fires once; failAll fires for every call (call count proves nothing else was sent).
+      const spec = api.failNext ?? api.failAll;
+      if (spec) {
+        if (api.failNext) api.failNext = null;
+        const isSpec = "status" in spec || "headers" in spec || "body" in spec || "errors" in spec;
+        const body = isSpec ? (spec.body ?? { get: p, errors: spec.errors ?? {}, results: 0, response: [] }) : { errors: spec };
+        return new Response(JSON.stringify(body), { status: isSpec ? (spec.status ?? 200) : 200, headers: { "content-type": "application/json", ...(spec.headers ?? {}) } });
+      }
       if (p === "/leagues") return ok(api.leagues);
       if (p === "/fixtures/lineups") return ok(api.lineups.get(q.fixture) ?? []);
       if (p === "/fixtures/statistics") return ok(api.stats.get(q.fixture) ?? []);

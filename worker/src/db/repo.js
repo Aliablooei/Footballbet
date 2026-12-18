@@ -10,6 +10,8 @@
 // - Time columns are compared with julianday() so legacy rows with different ISO formats still compare correctly.
 
 import { newId, nowIso, chunk } from "../lib/util.js";
+import { parseBackoff, backoffKey } from "../lib/backoff.js";
+import { settle } from "../engine/outcome.js";
 
 export const PROVIDER = "api-football";
 export const ST = {
@@ -173,7 +175,7 @@ export async function planLineupJobs(db, now, horizonHours, firstCheckMinutes) {
   const r = await run(db, `INSERT INTO scheduled_analysis_jobs(id,match_id,analysis_type,scheduled_at,status,idempotency_key,attempts,last_error,analysis_run_id,created_at,updated_at)
     SELECT 'job:lineup:'||m.id,m.id,'initial',strftime('%Y-%m-%dT%H:%M:%fZ',m.kickoff_at,'-'||?3||' minutes'),'pending','lineup:'||m.id,0,NULL,NULL,?1,?1
     FROM matches m JOIN competitions c ON c.id=m.competition_id
-    WHERE c.is_active=1 AND m.status IN ${NS} AND m.analyzed_at IS NULL AND julianday(m.kickoff_at)>julianday(?1) AND julianday(m.kickoff_at)<=julianday(?1,'+'||?2||' hours')
+    WHERE c.is_active=1 AND m.status IN ${NS} AND m.analyzed_at IS NULL AND m.lineups_confirmed=0 AND julianday(m.kickoff_at)>julianday(?1) AND julianday(m.kickoff_at)<=julianday(?1,'+'||?2||' hours')
       AND NOT EXISTS (SELECT 1 FROM scheduled_analysis_jobs j WHERE j.idempotency_key='lineup:'||m.id)`, t, horizonHours, firstCheckMinutes);
   await run(db, `UPDATE matches SET analysis_status='${ST.WAITING}',updated_at=?1 WHERE analysis_status='${ST.RECEIVED}' AND EXISTS (SELECT 1 FROM scheduled_analysis_jobs j WHERE j.idempotency_key='lineup:'||matches.id)`, t);
   return r.meta?.changes ?? 0;
@@ -183,14 +185,16 @@ export async function expireStaleJobs(db, now) {
   const a = await run(db, `UPDATE scheduled_analysis_jobs SET status='cancelled',last_error=COALESCE(last_error,'kickoff_passed_without_confirmed_lineups'),updated_at=?1
     WHERE status='pending' AND EXISTS (SELECT 1 FROM matches m WHERE m.id=scheduled_analysis_jobs.match_id AND (julianday(m.kickoff_at)<=julianday(?1) OR m.status NOT IN ${NS}))`, now);
   const b = await run(db, `UPDATE matches SET analysis_status='${ST.NOT_ANALYZED}',updated_at=?1 WHERE analyzed_at IS NULL AND analysis_status IN ('${ST.RECEIVED}','${ST.WAITING}','${ST.LINEUPS}','${ST.READY}') AND julianday(kickoff_at)<=julianday(?1)`, now);
-  return { jobs: a.meta?.changes ?? 0, matches: b.meta?.changes ?? 0 };
+  // jobs of matches whose official lineups were confirmed meanwhile (e.g. manual admin scan) need no further polling
+  const c = await run(db, `UPDATE scheduled_analysis_jobs SET status='completed',updated_at=?1 WHERE status='pending' AND analysis_type='initial' AND EXISTS (SELECT 1 FROM matches m WHERE m.id=scheduled_analysis_jobs.match_id AND m.lineups_confirmed=1)`, now);
+  return { jobs: a.meta?.changes ?? 0, matches: b.meta?.changes ?? 0, completed: c.meta?.changes ?? 0 };
 }
 
 export const dueLineupJobs = (db, now, limit) => all(db,
   `SELECT j.id job_id,j.attempts,j.match_id,m.provider_fixture_id,m.kickoff_at,c.tier FROM scheduled_analysis_jobs j
    JOIN matches m ON m.id=j.match_id JOIN competitions c ON c.id=m.competition_id
    WHERE j.analysis_type='initial' AND j.status='pending' AND julianday(j.scheduled_at)<=julianday(?1) AND julianday(m.kickoff_at)>julianday(?1)
-     AND m.status IN ${NS} AND m.analyzed_at IS NULL ORDER BY c.tier,m.kickoff_at LIMIT ?2`, now, limit);
+     AND m.status IN ${NS} AND m.analyzed_at IS NULL AND m.lineups_confirmed=0 ORDER BY c.tier,m.kickoff_at LIMIT ?2`, now, limit);
 
 export const updateJob = (db, id, { status, scheduledAt, attempts, error }) => run(db,
   "UPDATE scheduled_analysis_jobs SET status=COALESCE(?2,status),scheduled_at=COALESCE(?3,scheduled_at),attempts=COALESCE(?4,attempts),last_error=?5,updated_at=?6 WHERE id=?1", id, status ?? null, scheduledAt ?? null, attempts ?? null, error ?? null, nowIso());
@@ -281,7 +285,7 @@ export async function persistAnalysis(db, { match, modelVersion, result, input, 
   const sigs = result.predictions.filter((p) => p.signal).map((p) => ({
     pid: `pred:${runId}:${p.market}:${p.selection}`, level: p.level, score: p.score, market: p.market, selection: p.selection, prob: p.probability, fair: p.fairOdds,
     mo: p.marketOdds, bk: p.marketOdds != null ? `median:${p.bookmakers}` : null, edge: p.edge, conf: p.confidence,
-    comp: JSON.stringify(p.components), flags: JSON.stringify({ line: p.line, lineSource: p.lineSource, modelFlags: result.flags }),
+    comp: JSON.stringify(p.components), flags: JSON.stringify({ line: p.line, lineSource: p.lineSource, modelFlags: result.flags, valueBet: p.valueBet ?? null }),
   }));
   const output = { xg: result.xg, corners: result.corners, sample: result.sample, baseline: result.baseline, flags: result.flags, absences, predictions: result.predictions };
   const stmts = [
@@ -329,22 +333,42 @@ export const matchesAwaitingResult = (db, now, limit = 20) => all(db,
    AND julianday(kickoff_at)<=julianday(?1,'-115 minutes') AND julianday(kickoff_at)>=julianday(?1,'-3 days')
    ORDER BY kickoff_at LIMIT ?2`, now, limit);
 
+// Statistics retry policy. A fetch ATTEMPT is tracked separately from valid DATA (match_stats_attempts vs match_team_stats):
+// a missing/late corner feed is retried with back-off (6h, 24h, 72h) and then given up on after STATS_MAX_ATTEMPTS.
+export const STATS_MAX_ATTEMPTS = 4;
 export const matchesNeedingStats = (db, now, limit) => all(db,
   `SELECT m.id,m.provider_fixture_id,h.provider_id home_pid,a.provider_id away_pid,m.home_team_id,m.away_team_id FROM matches m
    JOIN competitions c ON c.id=m.competition_id JOIN teams h ON h.id=m.home_team_id JOIN teams a ON a.id=m.away_team_id
    WHERE c.is_active=1 AND m.status IN ${FIN} AND julianday(m.kickoff_at)>julianday(?1,'-120 days')
-     AND NOT EXISTS (SELECT 1 FROM match_team_stats s WHERE s.match_id=m.id)
-     AND (m.home_team_id IN (SELECT u.home_team_id FROM matches u WHERE u.status IN ${NS} AND julianday(u.kickoff_at) BETWEEN julianday(?1) AND julianday(?1,'+7 days') UNION SELECT u.away_team_id FROM matches u WHERE u.status IN ${NS} AND julianday(u.kickoff_at) BETWEEN julianday(?1) AND julianday(?1,'+7 days')))
-   ORDER BY m.kickoff_at DESC LIMIT ?2`, now, limit);
+     AND NOT EXISTS (SELECT 1 FROM match_team_stats s WHERE s.match_id=m.id AND s.corners IS NOT NULL)
+     AND NOT EXISTS (SELECT 1 FROM match_stats_attempts t WHERE t.match_id=m.id AND (t.attempts>=?3 OR julianday(t.next_attempt_at)>julianday(?1)))
+     AND (m.home_team_id IN (SELECT u.home_team_id FROM matches u WHERE u.status IN ${NS} AND julianday(u.kickoff_at) BETWEEN julianday(?1) AND julianday(?1,'+7 days') UNION SELECT u.away_team_id FROM matches u WHERE u.status IN ${NS} AND julianday(u.kickoff_at) BETWEEN julianday(?1) AND julianday(?1,'+7 days'))
+       OR m.away_team_id IN (SELECT u.home_team_id FROM matches u WHERE u.status IN ${NS} AND julianday(u.kickoff_at) BETWEEN julianday(?1) AND julianday(?1,'+7 days') UNION SELECT u.away_team_id FROM matches u WHERE u.status IN ${NS} AND julianday(u.kickoff_at) BETWEEN julianday(?1) AND julianday(?1,'+7 days')))
+   ORDER BY m.kickoff_at DESC LIMIT ?2`, now, limit, STATS_MAX_ATTEMPTS);
 
-export async function saveTeamStats(db, match, stats) {
-  const t = nowIso();
+/** Records one fetch attempt (status: ok | no_corners | error). First failure -> retry in 6h, second -> 24h, later -> 72h. */
+export const recordStatsAttempt = (db, matchId, status, now = nowIso()) => run(db,
+  `INSERT INTO match_stats_attempts(match_id,attempts,last_attempt_at,last_status,next_attempt_at)
+   VALUES(?1,1,?2,?3,CASE WHEN ?3='ok' THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ',?2,'+6 hours') END)
+   ON CONFLICT(match_id) DO UPDATE SET attempts=attempts+1,last_attempt_at=excluded.last_attempt_at,last_status=excluded.last_status,
+     next_attempt_at=CASE WHEN excluded.last_status='ok' THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ',excluded.last_attempt_at,'+'||(CASE match_stats_attempts.attempts WHEN 1 THEN 24 ELSE 72 END)||' hours') END`,
+  matchId, now, status);
+
+/**
+ * Stores corner totals ONLY when both teams' values are valid; otherwise nothing is written to match_team_stats (no NULL
+ * placeholder rows, no invented data) and the attempt is recorded for a later retry. Returns true when data was stored.
+ */
+export async function saveTeamStats(db, match, stats, now = nowIso()) {
   const byPid = Object.fromEntries(stats.map((s) => [s.teamProviderId, s.corners]));
   const rows = [{ team: match.home_team_id, c: byPid[match.home_pid] ?? null }, { team: match.away_team_id, c: byPid[match.away_pid] ?? null }];
-  // If corners are missing for either side, store NULLs for both: it marks the fixture as "attempted" without inventing data.
-  const bothKnown = rows.every((r) => r.c != null);
-  await run(db, `INSERT OR IGNORE INTO match_team_stats(id,match_id,team_id,corners,source,captured_at) SELECT 'mts:'||?2||':'||json_extract(value,'$.team'),?2,json_extract(value,'$.team'),json_extract(value,'$.c'),'${PROVIDER}',?3 FROM json_each(?1)`,
-    JSON.stringify(rows.map((r) => ({ team: r.team, c: bothKnown ? r.c : null }))), match.id, t);
+  const valid = (c) => Number.isInteger(c) && c >= 0 && c <= 40;
+  const bothKnown = rows.every((r) => valid(r.c));
+  if (bothKnown) {
+    await run(db, `INSERT INTO match_team_stats(id,match_id,team_id,corners,source,captured_at) SELECT 'mts:'||?2||':'||json_extract(value,'$.team'),?2,json_extract(value,'$.team'),json_extract(value,'$.c'),'${PROVIDER}',?3 FROM json_each(?1)
+      WHERE true ON CONFLICT(match_id,team_id) DO UPDATE SET corners=excluded.corners,captured_at=excluded.captured_at WHERE match_team_stats.corners IS NULL`,
+      JSON.stringify(rows.map((r) => ({ team: r.team, c: r.c }))), match.id, now);
+  }
+  await recordStatsAttempt(db, match.id, bothKnown ? "ok" : "no_corners", now);
   return bothKnown;
 }
 
@@ -397,16 +421,21 @@ export async function matchDetail(db, id) {
   const odds = await latestOdds(db, m.id);
   const parse = (s) => { try { return s ? JSON.parse(s) : null; } catch { return null; } };
   const out = parse(run_?.output_json);
+  const vbByKey = new Map((out?.predictions || []).map((x) => [`${x.market}|${x.selection}`, x.valueBet ?? null])); // Value Bet is separate from Signal
   return {
     match: { id: m.id, kickoff_at: m.kickoff_at, status: m.status, analysis_status: m.analysis_status, lineups_confirmed: !!m.lineups_confirmed, analyzed_at: m.analyzed_at, competition: m.competition_name, tier: m.tier, home: m.home_name, away: m.away_name },
     result, odds_captured_at: odds.capturedAt,
     lineups: parse(lineup?.payload_json) ? { captured_at: lineup.captured_at, teams: parse(lineup.payload_json).teams } : null,
     analysis: run_ ? { run_id: run_.id, model_version: run_.model_version_id, completed_at: run_.completed_at, xg: out?.xg, corners: out?.corners, sample: out?.sample, flags: out?.flags } : null,
-    predictions: preds.map((p) => ({ ...p, score_components: parse(p.score_components_json), flags: parse(p.flags_json), score_components_json: undefined, flags_json: undefined })),
+    predictions: preds.map((p) => ({ ...p, score_components: parse(p.score_components_json), flags: parse(p.flags_json), score_components_json: undefined, flags_json: undefined, value_bet: vbByKey.get(`${p.market}|${p.selection}`) ?? null })),
   };
 }
 
-export function listSignals(db, f = {}) {
+export async function listSignals(db, f = {}) {
+  const rows = await listSignalsRaw(db, f);
+  return rows.map((r) => { let vb = null; try { vb = r.flags_json ? JSON.parse(r.flags_json).valueBet ?? null : null; } catch { vb = null; } return { ...r, value_bet: vb }; });
+}
+function listSignalsRaw(db, f = {}) {
   const w = [], b = [];
   if (f.from) { w.push("julianday(m.kickoff_at)>=julianday(?)"); b.push(f.from); }
   if (f.to) { w.push("julianday(m.kickoff_at)<=julianday(?)"); b.push(f.to); }
@@ -435,8 +464,19 @@ export async function adminOverview(db, day) {
   const errors = await all(db, "SELECT task,started_at,status,details_json FROM cron_runs WHERE status IN ('error','partial') ORDER BY started_at DESC LIMIT 20");
   const usage = await all(db, "SELECT endpoint,response_status,cache_status,response_count,requested_at FROM api_usage_logs ORDER BY requested_at DESC LIMIT 30");
   const jobs = await all(db, "SELECT analysis_type,status,COUNT(*) n FROM scheduled_analysis_jobs GROUP BY analysis_type,status");
-  return { counts, statuses, crons, errors, usage, jobs, day };
+  const sbo = Object.entries(await syncBackoffs(db)).map(([competition, b]) => ({ competition, ...b }));
+  return { counts, statuses, crons, errors, usage, jobs, syncBackoffs: sbo, day };
 }
+
+// ------------------------------------------------------------------ sync failure backoff (system_settings, no schema change)
+export async function syncBackoffs(db) {
+  const rows = await all(db, "SELECT setting_key k,setting_value v,updated_at u FROM system_settings WHERE setting_key LIKE 'sync_backoff:%' LIMIT 100");
+  const out = {};
+  for (const r of rows) { const o = parseBackoff(r.v); if (o) out[r.k.slice("sync_backoff:".length)] = o; }
+  return out;
+}
+export const setSyncBackoff = (db, competitionId, state) => setSetting(db, backoffKey(competitionId), JSON.stringify(state), "automatic sync failure backoff");
+export const clearSyncBackoff = (db, competitionId) => run(db, "DELETE FROM system_settings WHERE setting_key=?", backoffKey(competitionId));
 
 export async function lastSyncs(db) {
   const rows = await all(db, "SELECT setting_key k,setting_value v FROM system_settings WHERE setting_key LIKE 'last_sync:%'");
@@ -471,4 +511,47 @@ export async function saveCalibrations(db, modelVersionId, fits, ranges, source)
   }
   if (stmts.length) await db.batch(stmts);
   return stmts.length / 2;
+}
+
+
+/** Value bets of the latest completed analysis of upcoming matches (read from the stored analysis output; no extra provider calls). */
+export async function listValueBets(db, { from, limit = 100 } = {}) {
+  const rows = await all(db, `SELECT ar.match_id,ar.output_json,m.kickoff_at,h.name home_name,a.name away_name,c.name competition_name,c.id competition_id
+    FROM analysis_runs ar JOIN matches m ON m.id=ar.match_id LEFT JOIN teams h ON h.id=m.home_team_id LEFT JOIN teams a ON a.id=m.away_team_id LEFT JOIN competitions c ON c.id=m.competition_id
+    WHERE ar.status='completed' AND julianday(m.kickoff_at)>=julianday(?1) ORDER BY m.kickoff_at ASC, ar.completed_at DESC LIMIT 400`, from);
+  const out = [], seenMatch = new Set();
+  for (const r of rows) {
+    if (seenMatch.has(r.match_id)) continue; // only the LATEST completed analysis of a match counts: never two value bets for one match/selection
+    seenMatch.add(r.match_id);
+    let o; try { o = JSON.parse(r.output_json); } catch { continue; }
+    for (const p of o?.predictions || []) {
+      if (!p.valueBet?.isValue) continue;
+      out.push({ match_id: r.match_id, kickoff_at: r.kickoff_at, home_name: r.home_name, away_name: r.away_name, competition_id: r.competition_id, competition_name: r.competition_name,
+        market: p.market, selection: p.selection, probability: p.probability, fair_odds: p.fairOdds, signal: !!p.signal, signal_level: p.signal ? p.level : null, value_bet: p.valueBet });
+    }
+  }
+  out.sort((a, b) => (b.value_bet.ev ?? 0) - (a.value_bet.ev ?? 0));
+  return out.slice(0, Math.min(Number(limit) || 100, 300));
+}
+
+/** Settled value bets (real odds recorded at analysis time + real result) for performance statistics. */
+export async function valueBetOutcomes(db, { limit = 1000 } = {}) {
+  const rows = await all(db, `SELECT ar.match_id,ar.output_json,m.kickoff_at,r.home_score,r.away_score,
+      (SELECT SUM(t.corners) FROM match_team_stats t WHERE t.match_id=m.id AND t.corners IS NOT NULL) corners_total,
+      (SELECT COUNT(*) FROM match_team_stats t WHERE t.match_id=m.id AND t.corners IS NOT NULL) corner_rows
+    FROM analysis_runs ar JOIN matches m ON m.id=ar.match_id JOIN match_results r ON r.match_id=m.id
+    WHERE ar.status='completed' ORDER BY julianday(m.kickoff_at) DESC, ar.completed_at DESC LIMIT ?1`, limit);
+  const out = [], seenMatch = new Set();
+  for (const r of rows) {
+    if (seenMatch.has(r.match_id)) continue; // latest completed analysis per match only (no double counting)
+    seenMatch.add(r.match_id);
+    let o; try { o = JSON.parse(r.output_json); } catch { continue; }
+    for (const p of o?.predictions || []) {
+      const vb = p.valueBet; if (!vb?.isValue || !(vb.marketOdds > 1)) continue;
+      const won = settle(p.market, p.selection, r.home_score, r.away_score, r.corner_rows >= 2 ? r.corners_total : null);
+      if (won == null) continue;
+      out.push({ kickoff: r.kickoff_at, market: p.market, level: p.signal ? p.level : null, odds: vb.marketOdds, won });
+    }
+  }
+  return out;
 }

@@ -1,0 +1,72 @@
+name: EPICORE UI Tests
+
+# Runs the Worker test suite and the real-browser (Playwright/Chromium) UI tests on Ubuntu.
+# No secrets, no Cloudflare access, no deploy: everything runs against the in-memory D1 shim and a fake provider.
+on:
+  pull_request:
+    paths:
+      - "worker/**"
+      - "public/**"
+      - ".github/workflows/epicore-ui-tests.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "worker/**"
+      - "public/**"
+      - ".github/workflows/epicore-ui-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: epicore-ui-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: npm test + npm run test:ui
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: worker
+    env:
+      SHOTS_DIR: ${{ runner.temp }}/epicore-ui-shots
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"   # worker/package.json engines: >=22 (node:sqlite is needed by the tests)
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            echo "::warning::worker/package-lock.json is missing, so npm ci is not possible; falling back to npm install. Commit a lockfile for reproducible builds."
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Install Playwright Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+
+      - name: Worker tests (npm test)
+        run: npm test
+
+      - name: UI tests (npm run test:ui)
+        run: npm run test:ui
+
+      - name: Upload UI screenshots (only when something failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: epicore-ui-screenshots
+          path: ${{ runner.temp }}/epicore-ui-shots
+          if-no-files-found: ignore
+          retention-days: 7

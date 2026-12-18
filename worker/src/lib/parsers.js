@@ -2,6 +2,8 @@
 // NOTE: these were written against the documented API-Football v3 response format and are exercised in
 // tests with SYNTHETIC payloads only. They have not been verified against live responses.
 
+/** Provider payloads can be truncated/odd: anything that is not an array counts as empty. */
+const arr = (x) => (Array.isArray(x) ? x.filter((i) => i && typeof i === "object") : []);
 export const FINISHED = new Set(["FT", "AET", "PEN"]);
 export const CANCELLED = new Set(["PST", "CANC", "ABD", "AWD", "WO"]);
 export const NOT_STARTED = new Set(["NS", "TBD"]);
@@ -13,7 +15,7 @@ const str = (v) => (v == null ? null : String(v));
 const num = (v) => (v == null || v === "" || Number.isNaN(Number(v)) ? null : Number(v));
 
 export function parseLeagues(body) {
-  return (body?.response || []).map((it) => ({
+  return arr(body?.response).map((it) => ({
     providerId: str(it.league?.id),
     name: it.league?.name ?? null,
     country: it.country?.name ?? null,
@@ -26,7 +28,7 @@ export function parseLeagues(body) {
 const isoDate = (d) => { const t = d ? new Date(d) : null; return t && !Number.isNaN(t.getTime()) ? t.toISOString() : null; };
 
 export function parseFixtures(body) {
-  return (body?.response || []).map((it) => {
+  return arr(body?.response).map((it) => {
     // Markets are settled on the 90-minute result: for AET/PEN use the full-time score, not the extra-time goals.
     const extra = ["AET", "PEN"].includes(it.fixture?.status?.short);
     const g = extra && it.score?.fulltime ? it.score.fulltime : it.goals;
@@ -47,7 +49,7 @@ export function parseFixtures(body) {
 }
 
 export function parseLineups(body) {
-  const teams = (body?.response || []).map((t) => ({
+  const teams = arr(body?.response).map((t) => ({
     teamProviderId: str(t.team?.id),
     formation: t.formation ?? null,
     startXI: (t.startXI || []).map((p) => ({ id: str(p.player?.id), name: p.player?.name ?? null, pos: p.player?.pos ?? null })),
@@ -58,14 +60,14 @@ export function parseLineups(body) {
 }
 
 export function parseStatistics(body) {
-  return (body?.response || []).map((t) => {
+  return arr(body?.response).map((t) => {
     const c = (t.statistics || []).find((s) => /^corner kicks$/i.test(s.type || ""));
     return { teamProviderId: str(t.team?.id), corners: c ? num(c.value) : null };
   }).filter((t) => t.teamProviderId);
 }
 
 export function parseInjuries(body) {
-  return (body?.response || []).map((it) => ({ teamProviderId: str(it.team?.id), playerId: str(it.player?.id), type: it.player?.type ?? null, reason: it.player?.reason ?? null }));
+  return arr(body?.response).map((it) => ({ teamProviderId: str(it.team?.id), playerId: str(it.player?.id), type: it.player?.type ?? null, reason: it.player?.reason ?? null }));
 }
 
 const MODEL_GOAL_LINES = new Set([0.5, 1.5, 2.5, 3.5]);
@@ -81,10 +83,13 @@ function lineOf(value) {
 /** Returns rows: {bookmaker, market, selection, odds} using EPICORE market codes. */
 export function parseOdds(body) {
   const rows = [];
-  for (const item of body?.response || []) {
-    for (const bk of item.bookmakers || []) {
-      const bookmaker = bk.name || str(bk.id);
-      for (const bet of bk.bets || []) {
+  for (const item of arr(body?.response)) {
+    const ut = Date.parse(item?.update);
+    const updatedAt = Number.isFinite(ut) ? new Date(ut).toISOString() : null; // provider-side update time of this odds block
+    for (const bk of arr(item.bookmakers)) {
+      const bookmaker = String(bk.name ?? "").trim() || String(bk.id ?? "").trim(); // a bookmaker without a usable name/id is skipped below
+      if (!bookmaker) continue;
+      for (const bet of arr(bk.bets)) {
         const name = String(bet.name || "");
         const id = Number(bet.id);
         let kind = null;
@@ -93,21 +98,21 @@ export function parseOdds(body) {
         else if (id === 8 || /^both teams score$/i.test(name)) kind = "BTTS";
         else if (id === 45 || (/corner/i.test(name) && /over\/under|total/i.test(name) && !/1st|2nd|half|team|home|away|asian|handicap/i.test(name))) kind = "TOTAL_CORNERS";
         if (!kind) continue;
-        for (const v of bet.values || []) {
+        for (const v of arr(bet.values)) {
           const odds = num(v.odd);
           if (!odds || odds <= 1) continue;
           const val = String(v.value ?? "").trim();
           if (kind === "1X2") {
             const sel = { home: "HOME", draw: "DRAW", away: "AWAY", 1: "HOME", x: "DRAW", 2: "AWAY" }[val.toLowerCase()];
-            if (sel) rows.push({ bookmaker, market: kind, selection: sel, odds });
+            if (sel) rows.push({ bookmaker, market: kind, selection: sel, odds, updatedAt });
           } else if (kind === "BTTS") {
             const sel = { yes: "YES", no: "NO" }[val.toLowerCase()];
-            if (sel) rows.push({ bookmaker, market: kind, selection: sel, odds });
+            if (sel) rows.push({ bookmaker, market: kind, selection: sel, odds, updatedAt });
           } else {
             const l = lineOf(val);
             if (!l) continue;
             if (kind === "TOTAL_GOALS" && !MODEL_GOAL_LINES.has(l.line)) continue;
-            rows.push({ bookmaker, market: kind, selection: `${l.side}_${l.line}`, odds });
+            rows.push({ bookmaker, market: kind, selection: `${l.side}_${l.line}`, odds, updatedAt });
           }
         }
       }

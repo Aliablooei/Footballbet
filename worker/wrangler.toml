@@ -8,13 +8,18 @@ database_name = "epicore-db"
 database_id = "52db76c4-a892-4677-a78f-68179e94450b"
 migrations_dir = "migrations"
 
+[observability]
+# Workers Logs: invocation logs of every Cron tick and request (7 days, 0.5 GB/day on the free plan). Takes effect on the next deploy.
+enabled = true
+head_sampling_rate = 1
+
 [triggers]
 # Every 5 minutes: lineup checks run at kickoff -60/-40/-25 min, so the tick must be frequent.
 # Each tick is cheap: it makes ZERO API calls unless something is due, and all calls go through the atomic quota (80 auto / 90 total per UTC day).
 crons = ["*/5 * * * *"]
 
 [vars]
-# Both spellings are allowed because the repo owner spelling was inconsistent in the inputs. Remove the wrong one after confirming.
+# Only the real GitHub Pages origin of the owner (no path, no trailing slash). Add a custom domain here if you ever use one.
 ALLOWED_ORIGINS = "https://aliablooei.github.io"
 # Optional (defaults shown):
 # D1_QUERY_LIMIT = "45"     # free plan allows ~50 queries per invocation; raise on a paid plan

@@ -13,3 +13,8 @@ GitHub Pages (PWA، فقط shell استاتیک کش می‌شود، API هرگ�
 
 ## ظرفیت
 با بودجه ۸۰ درخواست خودکار در روز، تقریباً ۷ تا ۱۲ بازی تحلیل‌شده در روز (بسته به کش و تعداد تیم‌ها). بازی‌های بیشتر به‌صورت صادقانه `not_analyzed` می‌شوند.
+
+
+## افزوده‌ها (بازبینی)
+- `lib/budget.js`: بودجه D1 سخت + رزرو؛ `lib/provider.js`: تشخیص ۴۲۹ و breaker هر اجرا؛ `match_stats_attempts` (0101): وضعیت تلاش جدا از داده؛ `planLineupJobs/dueLineupJobs` فقط برای `lineups_confirmed=0`.
+- `engine/value.js` (Value Bet)، `engine/experiments.js` (مقایسهٔ آزمایشی، بدون اثر روی تولید)، `splitByKickoffGroups` + `settleMinutes` در `engine/backtest.js`.

@@ -2,6 +2,7 @@
 // or {"matches":[...]}. Output: JSON report on stdout (and --out FILE). Never touches any database or network.
 import { readFileSync, writeFileSync } from "node:fs";
 import { runBacktest } from "../src/engine/backtest.js";
+import { compareOpponentAdjustment } from "../src/engine/experiments.js";
 
 const args = process.argv.slice(2);
 const file = args.find((a) => !a.startsWith("--"));
@@ -10,6 +11,13 @@ if (!file) { console.error("usage: node scripts/backtest-cli.js matches.json [--
 const raw = JSON.parse(readFileSync(file, "utf8"));
 const matches = Array.isArray(raw) ? raw.flatMap((r) => r.results || []) : raw.matches || raw.results || [];
 if (!matches.length) { console.error("no matches in input"); process.exit(1); }
+if (args.includes("--compare-opponent")) {
+  // Experiment only (never changes the model): paired temporal comparison of opponent-adjusted ratings vs the current model.
+  const cmp = compareOpponentAdjustment(matches);
+  console.log(JSON.stringify(cmp, null, 2));
+  console.error(`\ndecision: ${cmp.decision} ${cmp.reasons.join("; ")}`);
+  process.exit(0);
+}
 const result = runBacktest(matches);
 const text = JSON.stringify(result, null, 2);
 if (outIdx >= 0 && args[outIdx + 1]) writeFileSync(args[outIdx + 1], text);

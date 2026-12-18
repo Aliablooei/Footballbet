@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createD1 } from "./helpers/d1.js";
 import { makeFakeApi, fx, lineupFor, oddsFor, historyFixtures } from "./helpers/fakeApi.js";
 import * as repo from "../src/db/repo.js";
-import { syncLeagues, resolveDefaultCompetitions, syncCompetitionFixtures } from "../src/jobs/sync.js";
+import { syncLeagues, resolveDefaultCompetitions, syncCompetitionFixtures, TARGET_COMPETITIONS } from "../src/jobs/sync.js";
 import { runTick } from "../src/jobs/scheduler.js";
 import { analyzeOne } from "../src/jobs/analysis.js";
 import { scanLineups } from "../src/jobs/lineups.js";
@@ -234,4 +234,222 @@ test("corner statistics are collected into match_team_stats and, once enough exi
   const rows = await q(db, "SELECT selection,probability FROM predictions WHERE market='TOTAL_CORNERS'");
   assert.deepEqual(rows.map((x) => x.selection).sort(), ["OVER_9.5", "UNDER_9.5"]);
   assert.ok(Math.abs(rows[0].probability + rows[1].probability - 1) < 1e-4);
+});
+
+test("lineup queue: a match whose official lineups are already confirmed never enters (or stays in) the lineup queue; analysis is not repeated", async () => {
+  const { db, api, env } = await setup({ upcoming: [{ id: 9500, home: 1, away: 2, in: 40 }, { id: 9501, home: 3, away: 4, in: 40 }] });
+  env.D1_QUERY_LIMIT = "500"; // this test is about the queue, not the D1 budget (tested separately)
+  const confirmed = await repo.getMatch(db, "9500");
+  await repo.confirmLineups(db, confirmed.id, null, { teams: [] });          // e.g. a manual admin scan, before any job exists
+  const t0 = Date.now();
+  const r = await runTick(env, db, { fetchImpl: api.fetchImpl, now: minutes(0, t0) });
+  assert.equal(await n(db, "SELECT COUNT(*) FROM scheduled_analysis_jobs WHERE idempotency_key=?", "lineup:" + confirmed.id), 0, "confirmed match is not queued");
+  assert.equal(await n(db, "SELECT COUNT(*) FROM scheduled_analysis_jobs WHERE idempotency_key=?", "lineup:" + (await repo.getMatch(db, "9501")).id), 1, "unconfirmed match is queued on schedule");
+  assert.equal(api.calls.filter((c) => c.startsWith("/fixtures/lineups") && c.includes("fixture=9500")).length, 0, "no lineup request for the confirmed match");
+  assert.equal(api.calls.filter((c) => c.startsWith("/fixtures/lineups") && c.includes("fixture=9501")).length, 1);
+  assert.equal(r.steps.analysis.analyzed, 1);
+  const r2 = await runTick(env, db, { fetchImpl: api.fetchImpl, now: minutes(6, t0) });
+  assert.equal(r2.steps.analysis.analyzed, 0, "analysis runs once");
+  assert.equal(await n(db, "SELECT COUNT(*) FROM analysis_runs WHERE match_id=?", confirmed.id), 1);
+
+  // a PENDING job for a match that was confirmed afterwards (manual scan) is completed, not polled
+  const m2 = await repo.getMatch(db, "9501");
+  await repo.confirmLineups(db, m2.id, null, { teams: [] });
+  const before = api.count("/fixtures/lineups");
+  await runTick(env, db, { fetchImpl: api.fetchImpl, now: minutes(12, t0) });
+  assert.equal(api.count("/fixtures/lineups"), before, "no lineup request after manual confirmation");
+  assert.equal(await n(db, "SELECT status FROM scheduled_analysis_jobs WHERE idempotency_key=?", "lineup:" + m2.id), "completed");
+});
+
+// ---------------------------------------------------------------- provider rate limit: Cron circuit breaker
+const RL429 = { status: 429, errors: { rateLimit: "Too many requests. You have exceeded the limit of requests per minute of your subscription." }, headers: { "retry-after": "30" } };
+const RL200 = { status: 200, errors: { rateLimit: "Too many requests" } };           // HTTP 200 with errors.rateLimit in the body
+const tickRL = async (ctx, now, spec) => {
+  ctx.env.D1_QUERY_LIMIT = "500"; ctx.api.failAll = spec; const base = ctx.api.calls.length;
+  const report = await runTick(ctx.env, ctx.db, { fetchImpl: ctx.api.fetchImpl, now });
+  return { report, sent: ctx.api.calls.slice(base) };
+};
+const deferredAll = (r) => ["results", "sync", "stats"].every((s) => r.steps[s].deferred === "provider_rate_limited" || r.steps[s].stoppedBy === "provider_rate_limited");
+
+test("circuit breaker @lineups: first rate limit stops every later provider call in the run; independent analysis still runs and is stored", async () => {
+  const ctx = await setup({ upcoming: [{ id: 9350, home: 1, away: 2, in: 40 }, { id: 9351, home: 3, away: 4, in: 40 }] });
+  const { db } = ctx;
+  await repo.confirmLineups(db, (await repo.getMatch(db, "9350")).id, null, { teams: [] });
+  ctx.env.ENABLE_INJURIES = "1";
+  const { report, sent } = await tickRL(ctx, minutes(0), RL429);
+  assert.equal(sent.length, 1, `only the first request reached API-Football: ${sent.join(" ")}`);
+  assert.ok(sent[0].startsWith("/fixtures/lineups"));
+  assert.equal(report.steps.lineups.stoppedBy, "provider_rate_limited");
+  assert.equal(report.steps.analysis.analyzed, 1, "analysis continues from stored history");
+  assert.equal(await n(db, "SELECT COUNT(*) FROM predictions WHERE analysis_run_id IN (SELECT id FROM analysis_runs WHERE match_id=?)", (await repo.getMatch(db, "9350")).id), 13);
+  const out = await n(db, "SELECT output_json FROM analysis_runs WHERE status='completed'");
+  assert.match(out, /odds_unavailable:provider_rate_limited/); assert.match(out, /absences_unknown:provider_rate_limited/);
+  assert.ok(deferredAll(report));
+  assert.ok(report.steps.evaluate && !report.steps.evaluate.error, "local evaluation still runs");
+  assert.equal(report.providerRateLimit.step, "lineups"); assert.equal(report.providerRateLimit.status, 429); assert.equal(report.providerRateLimit.retry_after_sec, 30);
+  assert.ok(report.errors.some((e) => e.code === "provider_rate_limited" && e.step === "lineups"));
+  assert.equal(report.errors.filter((e) => e.code === "provider_rate_limited").length, 1, "reported once");
+  assert.ok(!JSON.stringify(report).includes("KEY-TEST-0001"));
+  // the lineup attempt was NOT consumed by the rate limit
+  assert.equal(await n(db, "SELECT attempts FROM scheduled_analysis_jobs WHERE idempotency_key=?", "lineup:" + (await repo.getMatch(db, "9351")).id), 0);
+
+  // next Cron run: breaker is per run, so work resumes
+  ctx.api.failAll = null;
+  const r2 = await runTick(ctx.env, db, { fetchImpl: ctx.api.fetchImpl, now: minutes(6) });
+  assert.equal(r2.providerRateLimit, undefined);
+  assert.equal(r2.steps.lineups.checked, 1);
+});
+
+test("circuit breaker @odds: rate limit while fetching odds stops injuries and everything else; analysis result is still saved", async () => {
+  const ctx = await setup({ upcoming: [{ id: 9352, home: 1, away: 3, in: 40 }] });
+  const { db } = ctx; ctx.env.ENABLE_INJURIES = "1";
+  await repo.confirmLineups(db, (await repo.getMatch(db, "9352")).id, null, { teams: [] });
+  const { report, sent } = await tickRL(ctx, minutes(0), RL429);
+  assert.equal(sent.length, 1); assert.ok(sent[0].startsWith("/odds"));
+  assert.equal(sent.filter((c) => c.startsWith("/injuries")).length, 0);
+  assert.equal(report.steps.analysis.analyzed, 1);
+  assert.ok((await repo.getMatch(db, "9352")).analyzed_at);
+  assert.equal(await n(db, "SELECT COUNT(*) FROM predictions"), 13);
+  assert.ok(deferredAll(report));
+  assert.equal(report.providerRateLimit.step, "analysis"); assert.equal(report.providerRateLimit.endpoint, "/odds");
+});
+
+test("circuit breaker @results (HTTP 200 + errors.rateLimit): no sync/stats requests; evaluation continues", async () => {
+  const ctx = await setup({ upcoming: [{ id: 9360, home: 1, away: 2, in: -180 }] });
+  const { report, sent } = await tickRL(ctx, minutes(0), RL200);
+  assert.equal(sent.length, 1); assert.ok(sent[0].startsWith("/fixtures?ids="));
+  assert.equal(report.steps.results.stoppedBy, "provider_rate_limited");
+  assert.equal(report.steps.sync.deferred, "provider_rate_limited"); assert.equal(report.steps.stats.deferred, "provider_rate_limited");
+  assert.ok(report.steps.evaluate && !report.steps.evaluate.error);
+  assert.equal(report.providerRateLimit.step, "results"); assert.equal(report.providerRateLimit.status, 200);
+  assert.equal(await repo.getSetting(ctx.db, "throttle:results"), null, "a rate-limited results check is not recorded as done");
+});
+
+test("circuit breaker @sync: a stale competition triggers one request; the rate limit stops the other competitions and stats", async () => {
+  const ctx = await setup({ upcoming: [] });
+  await repo.setSetting(ctx.db, `last_sync:${ctx.comp.id}`, "2020-01-01T00:00:00.000Z", "test");
+  await ctx.db.prepare("DELETE FROM api_cache").run();   // fixtures are cached for 1h: a cache hit correctly sends no request
+  const { report, sent } = await tickRL(ctx, minutes(0), RL429);
+  assert.equal(sent.length, 1); assert.ok(sent[0].startsWith("/fixtures?"));
+  assert.equal(report.steps.sync.stoppedBy, "provider_rate_limited");
+  assert.equal(report.steps.stats.deferred, "provider_rate_limited");
+  assert.equal(report.providerRateLimit.step, "sync");
+});
+
+test("circuit breaker @stats: rate limit on the first statistics request ends the run", async () => {
+  const ctx = await setup({ upcoming: [{ id: 9370, home: 1, away: 2, in: 60 * 30 }] });   // outside the lineup planning horizon
+  const { report, sent } = await tickRL(ctx, minutes(0), RL429);
+  assert.equal(sent.length, 1, sent.join(" ")); assert.ok(sent[0].startsWith("/fixtures/statistics"));
+  assert.equal(report.steps.stats.stoppedBy, "provider_rate_limited");
+  assert.equal(report.providerRateLimit.step, "stats");
+});
+
+test("circuit breaker: ordinary provider errors (bad key / plan / HTTP 500) are NOT rate limits and do not stop the run", async () => {
+  const ctx = await setup({ upcoming: [{ id: 9380, home: 1, away: 4, in: 40 }] });
+  const { db } = ctx; ctx.env.ENABLE_INJURIES = "1"; ctx.env.D1_QUERY_LIMIT = "500";
+  await repo.confirmLineups(db, (await repo.getMatch(db, "9380")).id, null, { teams: [] });
+  ctx.api.failNext = { errors: { plan: "Free plans do not have access to this season, try from 2021 to 2023." } };   // once: odds fails with a plan error
+  const base = ctx.api.calls.length;
+  const report = await runTick(ctx.env, db, { fetchImpl: ctx.api.fetchImpl, now: minutes(0) });
+  const sent = ctx.api.calls.slice(base);
+  assert.ok(sent.some((c) => c.startsWith("/odds")) && sent.some((c) => c.startsWith("/injuries")), "injuries are still requested after a plan error: " + sent.join(" "));
+  assert.equal(report.providerRateLimit, undefined);
+  assert.ok(!report.errors.some((e) => e.code === "provider_rate_limited"));
+  assert.equal(report.steps.analysis.analyzed, 1);
+  assert.notEqual(report.steps.results.deferred, "provider_rate_limited");
+});
+
+test("corner statistics: attempts are tracked separately from data; back-off retry (6h/24h/72h), capped at 4; partial data is never stored; late data is picked up; legacy NULL rows are upgraded", async () => {
+  const { db, api, env } = await setup({ upcoming: [{ id: 9410, home: 1, away: 2, in: 60 * 24 * 6 }] });
+  const t0 = Date.now(), H = 60;
+  const { collectStats } = await import("../src/jobs/results.js");
+  const run = async (min) => { await db.prepare("DELETE FROM api_quota_daily").run(); await db.prepare("DELETE FROM api_quota_task_daily").run(); return runStats(min); };
+  const runStats = (min) => collectStats(env, db, { limit: 100, kind: "manual", fetchImpl: api.fetchImpl, now: minutes(min, t0) });
+  const rowsOf = (pf) => q(db, "SELECT s.corners FROM match_team_stats s JOIN matches m ON m.id=s.match_id WHERE m.provider_fixture_id=?", pf);
+  const att = (pf) => q(db, "SELECT a.attempts,a.last_status,a.next_attempt_at FROM match_stats_attempts a JOIN matches m ON m.id=a.match_id WHERE m.provider_fixture_id=?", pf);
+  const reqs = (pf) => api.calls.filter((c) => c === `/fixtures/statistics?fixture=${pf}`).length;
+  const cand = (await q(db, "SELECT m.provider_fixture_id pf,h.provider_id hp,a.provider_id ap FROM matches m JOIN teams h ON h.id=m.home_team_id JOIN teams a ON a.id=m.away_team_id WHERE m.status='FT' AND (h.provider_id IN ('1','2') OR a.provider_id IN ('1','2')) ORDER BY m.id"));
+  assert.ok(cand.length >= 6);
+  const [F, G, L] = cand;
+  const stat = (c, v) => ({ team: { id: Number(c) }, statistics: [{ type: "Corner Kicks", value: v }] });
+
+  // 1) feed has no corner data at all: nothing stored (no NULL placeholders), every attempt recorded
+  const r1 = await run(0);
+  assert.equal(r1.attempted, cand.length); assert.equal(r1.withCorners, 0);
+  assert.equal(await n(db, "SELECT COUNT(*) FROM match_team_stats"), 0, "no placeholder rows");
+  assert.equal(await n(db, "SELECT COUNT(*) FROM match_stats_attempts WHERE last_status='no_corners' AND attempts=1"), cand.length);
+  // 2) not asked again inside the back-off window (no API requests at all)
+  const calls = api.calls.length;
+  assert.equal((await run(1 * H)).attempted, 0); assert.equal(api.calls.length, calls);
+  // 3) the feed now has data for F (both teams) but only ONE team for G
+  api.stats.set(F.pf, [stat(F.hp, 7), stat(F.ap, 4)]);
+  api.stats.set(G.pf, [stat(G.hp, 6)]);
+  const r2 = await run(7 * H);
+  assert.equal(r2.attempted, cand.length); assert.equal(r2.withCorners, 1, "only F is complete");
+  assert.deepEqual((await rowsOf(F.pf)).map((r) => r.corners).sort(), [4, 7]);
+  assert.equal((await rowsOf(G.pf)).length, 0, "partial data is not stored");
+  assert.equal((await att(F.pf))[0].last_status, "ok"); assert.equal((await att(G.pf))[0].last_status, "no_corners");
+  assert.ok((await att(G.pf))[0].next_attempt_at > minutes(30 * H, t0), "second failure backs off ~24h");
+  // 4) F is done and never requested again; G follows the schedule 24h then 72h, then is given up after 4 attempts
+  assert.equal((await run(32 * H)).attempted, cand.length - 1);
+  assert.equal((await run(105 * H)).attempted, cand.length - 1);
+  assert.equal((await att(G.pf))[0].attempts, 4);
+  assert.equal((await run(5 * 24 * H)).attempted, 0, "attempt cap reached");
+  assert.equal(reqs(F.pf), 2, "F: first no-data attempt, then success; never again");
+  assert.equal(reqs(G.pf), 4);
+  // 5) legacy rows (NULL corners from the old behaviour) do not block the match, and real data upgrades them
+  await db.prepare("DELETE FROM match_stats_attempts WHERE match_id=(SELECT id FROM matches WHERE provider_fixture_id=?)").bind(L.pf).run();
+  const lid = await n(db, "SELECT id FROM matches WHERE provider_fixture_id=?", L.pf);
+  const [lh, la] = [await n(db, "SELECT home_team_id FROM matches WHERE id=?", lid), await n(db, "SELECT away_team_id FROM matches WHERE id=?", lid)];
+  await db.prepare("INSERT INTO match_team_stats(id,match_id,team_id,corners,source,captured_at) VALUES(?,?,?,NULL,'api-football','x'),(?,?,?,NULL,'api-football','x')").bind(`mts:${lid}:${lh}`, lid, lh, `mts:${lid}:${la}`, lid, la).run();
+  api.stats.set(L.pf, [stat(L.hp, 9), stat(L.ap, 2)]);
+  assert.equal((await run(5 * 24 * H + 1)).withCorners, 1);
+  assert.deepEqual((await rowsOf(L.pf)).map((r) => r.corners).sort(), [2, 9]);
+  assert.equal(await n(db, "SELECT COUNT(*) FROM match_team_stats WHERE match_id=?", lid), 2, "upgraded in place, no duplicates");
+});
+
+
+test("scheduler: every D1 statement (lock, cron start/finish, release) is counted; lock is released even when the budget is exhausted", async () => {
+  for (const limit of ["8", "12", "20", "45"]) {
+    const { db, api, env } = await setup();
+    env.D1_QUERY_LIMIT = limit;
+    let real = 0; const prep = db.prepare.bind(db); const bat = db.batch.bind(db);
+    const counting = {
+      prepare: (sql) => { const st = prep(sql); return new Proxy(st, { get(t, p) { if (p === "bind") return (...a) => { const b = t.bind(...a); return new Proxy(b, { get(t2, p2) { if (["run", "all", "first", "raw"].includes(p2)) return (...x) => { real++; return t2[p2](...x); }; return typeof t2[p2] === "function" ? t2[p2].bind(t2) : t2[p2]; } }); }; if (["run", "all", "first", "raw"].includes(p)) return (...x) => { real++; return t[p](...x); }; return typeof t[p] === "function" ? t[p].bind(t) : t[p]; } }); },
+      batch: (b) => { real += b.length; return bat(b); },
+    };
+    const r = await runTick(env, counting, { fetchImpl: api.fetchImpl, now: minutes(0) });
+    assert.ok(r.d1_queries <= Number(limit), `limit ${limit}: reported ${r.d1_queries}`);
+    assert.equal(real, r.d1_queries, `limit ${limit}: reported equals real statements (${real})`);
+    assert.ok(real <= Number(limit), `limit ${limit}: real ${real}`);
+    assert.equal(await n(db, "SELECT COUNT(*) FROM job_locks WHERE name='cron' AND locked_until>?", new Date().toISOString()), 0, "lock released");
+    assert.equal(await n(db, "SELECT COUNT(*) FROM cron_runs WHERE finished_at IS NULL"), 0, "cron run finished");
+  }
+});
+
+
+test("target competitions: exactly the 8 product-scope leagues (no Azadegan)", () => {
+  assert.deepEqual(TARGET_COMPETITIONS.map((t) => t.label), ["Premier League", "La Liga", "Bundesliga", "Serie A", "Ligue 1", "Persian Gulf Pro League", "UEFA Champions League", "UEFA Europa League"]);
+  assert.equal(TARGET_COMPETITIONS.length, 8);
+  assert.ok(!TARGET_COMPETITIONS.some((t) => /azadegan/i.test(t.label) || t.name.test("Azadegan League")));
+});
+
+test("resolution works with >1000 leagues in D1 (targets sorted late), activates exactly the 8, ignores same-name leagues of other countries", async () => {
+  const db = createD1(), api = makeFakeApi();
+  const env = { DB: db, API_FOOTBALL_KEY: "KEY-TEST-0001", EPICORE_ADMIN_TOKEN: "adm-token" };
+  const L = (id, name, country, type = "League") => ({ league: { id, name, type }, country: { name: country }, seasons: [{ year: 2026, current: true }] });
+  const filler = Array.from({ length: 1250 }, (_, i) => L(100000 + i, `A Filler League ${String(i).padStart(4, "0")}`, `Aaa${i % 50}`));
+  const decoys = [L(900001, "Premier League", "Egypt"), L(900002, "Bundesliga", "Austria"), L(900003, "Serie A", "Brazil"), L(900004, "La Liga", "Venezuela"), L(900005, "Azadegan League", "Iran")];
+  const targets = [L(39, "Premier League", "England"), L(140, "La Liga", "Spain"), L(78, "Bundesliga", "Germany"), L(135, "Serie A", "Italy"), L(61, "Ligue 1", "France"), L(290, "Persian Gulf Pro League", "Iran"), L(2, "UEFA Champions League", "World", "Cup"), L(3, "UEFA Europa League", "World", "Cup")];
+  api.leagues = [...filler, ...decoys, ...targets];
+  await syncLeagues(env, db, {}, { kind: "manual", fetchImpl: api.fetchImpl });
+  assert.ok((await n(db, "SELECT COUNT(*) FROM competitions")) > 1000);
+  const r = await resolveDefaultCompetitions(db);
+  assert.deepEqual(r.unmatched, []);
+  assert.equal(r.matched.length, 8);
+  const active = (await db.prepare("SELECT provider_id FROM competitions WHERE is_active=1 ORDER BY provider_id").all()).results.map((x) => x.provider_id).sort();
+  assert.deepEqual(active, ["135", "140", "2", "290", "3", "39", "61", "78"].sort());
+  // idempotent
+  assert.equal((await resolveDefaultCompetitions(db)).matched.length, 8);
+  assert.equal(await n(db, "SELECT COUNT(*) FROM competitions WHERE is_active=1"), 8);
 });

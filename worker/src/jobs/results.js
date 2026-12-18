@@ -1,28 +1,34 @@
 import * as repo from "../db/repo.js";
-import { createProvider } from "../lib/provider.js";
+import { createProvider, isProviderRateLimited } from "../lib/provider.js";
 import { settle } from "../engine/outcome.js";
 import { isCancelled } from "../lib/parsers.js";
 import { nowIso } from "../lib/util.js";
 
-export async function updateResults(env, db, { kind = "auto", fetchImpl, now = nowIso() } = {}) {
+export async function updateResults(env, db, { kind = "auto", fetchImpl, now = nowIso(), breaker = null } = {}) {
   const pending = await repo.matchesAwaitingResult(db, now, 20);
   if (!pending.length) return { checked: 0 };
-  const provider = createProvider(env, db, { kind, fetchImpl });
+  const provider = createProvider(env, db, { kind, fetchImpl, breaker });
   const fixtures = await provider.fixturesByIds(pending.map((p) => p.provider_fixture_id));
   const r = await repo.upsertFixtures(db, fixtures);
   return { checked: pending.length, returned: fixtures.length, ...r };
 }
 
 /** Corner statistics for finished matches of teams playing soon (feeds the corners model; lowest priority). */
-export async function collectStats(env, db, { limit = 3, kind = "auto", fetchImpl, now = nowIso(), canContinue = () => true } = {}) {
+export async function collectStats(env, db, { limit = 3, kind = "auto", fetchImpl, now = nowIso(), canContinue = () => true, breaker = null } = {}) {
   const todo = await repo.matchesNeedingStats(db, now, limit);
-  const provider = createProvider(env, db, { kind, fetchImpl });
+  const provider = createProvider(env, db, { kind, fetchImpl, breaker });
   let saved = 0, withCorners = 0;
   for (const m of todo) {
     if (!canContinue()) break;
-    const stats = await provider.statistics(m.provider_fixture_id);
+    let stats;
+    try { stats = await provider.statistics(m.provider_fixture_id); }
+    catch (e) {
+      // Rate limits and exhausted quotas are not the match's fault: no attempt is counted, the run just stops.
+      if (isProviderRateLimited(e) || ["quota_exhausted", "task_budget_exhausted", "provider_not_configured"].includes(e.code)) throw e;
+      await repo.recordStatsAttempt(db, m.id, "error", now); saved++; continue;
+    }
     saved++;
-    if (await repo.saveTeamStats(db, m, stats)) withCorners++;
+    if (await repo.saveTeamStats(db, m, stats, now)) withCorners++;
   }
   return { attempted: saved, withCorners };
 }

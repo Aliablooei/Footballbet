@@ -19,8 +19,8 @@ export function nextLineupCheck(kickoffIso, attempts, now = nowIso()) {
  * One lineup request for one match. Analysis is NEVER triggered from here; it only records confirmation.
  * `manual` bypasses the job schedule (admin tool) but not the "kickoff not passed" rule.
  */
-export async function scanLineups(env, db, job, { kind = "auto", fetchImpl, now = nowIso() } = {}) {
-  const provider = createProvider(env, db, { kind, fetchImpl });
+export async function scanLineups(env, db, job, { kind = "auto", fetchImpl, now = nowIso(), breaker = null } = {}) {
+  const provider = createProvider(env, db, { kind, fetchImpl, breaker });
   const lineup = await provider.lineups(job.provider_fixture_id);
   if (lineup.confirmed) {
     const changed = await repo.confirmLineups(db, job.match_id, job.job_id ?? null, { teams: lineup.teams });

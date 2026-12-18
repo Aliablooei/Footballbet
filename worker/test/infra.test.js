@@ -7,10 +7,10 @@ import { reserveQuota, quotaStatus, LIMITS, taskHasBudget, TASK_BUDGET } from ".
 import { parseBearer, requireAdmin } from "../src/lib/auth.js";
 import { providerGet } from "../src/lib/provider.js";
 import { safeEqual, redact, HttpError } from "../src/lib/util.js";
-import { additiveMigrationSql, EXISTING, ADDITIVE } from "../schema/expected-schema.js";
-import { createD1 as mk, testSchemaSql, LIVE_SCHEMA_SQL } from "./helpers/d1.js";
+import { additiveMigrationSql, additiveMigrationSql0101, EXISTING, ADDITIVE, ADDITIVE_0101 } from "../schema/expected-schema.js";
+import { createD1 as mk, testSchemaSql, LIVE_SCHEMA_SQL, expandParams } from "./helpers/d1.js";
 import { parseOdds, parseLineups, parseStatistics } from "../src/lib/parsers.js";
-import { withQueryBudget } from "../src/lib/budget.js";
+import { withQueryBudget, D1BudgetError, isD1Budget } from "../src/lib/budget.js";
 import { oddsFor, lineupFor } from "./helpers/fakeApi.js";
 
 test("quota: hard caps 80 auto / 90 total, atomic under 300 concurrent reservations", async () => {
@@ -117,7 +117,7 @@ test("schema: committed migration equals generator output, is purely additive, a
 
 test("legacy migrations are quarantined and not in the migrations dir", () => {
   const { readdirSync } = require_fs();
-  assert.deepEqual(readdirSync(new URL("../migrations/", import.meta.url)), ["0100_epicore_v2_additive_tables.sql"]);
+  assert.deepEqual(readdirSync(new URL("../migrations/", import.meta.url)), ["0100_epicore_v2_additive_tables.sql", "0101_epicore_v2_stats_attempts.sql"]);
 });
 import * as fs from "node:fs";
 function require_fs() { return fs; }
@@ -144,6 +144,30 @@ test("query budget wrapper counts statements and exposes remaining", async () =>
   assert.equal(db.used(), 4); assert.equal(db.remaining(), 1);
 });
 
+test("query budget is a HARD stop: boundary, batches counted per statement, reserve for closing statements", async () => {
+  const raw = createD1(); let sent = 0;
+  const spy = { prepare: (q) => raw.prepare(q), batch: (b) => { sent += b.length; return raw.batch(b); } };
+  const db = withQueryBudget(spy, 6, { reserve: 2 });
+  assert.equal(db.remaining(), 4);
+  await db.batch([db.prepare("SELECT 1"), db.prepare("SELECT 2"), db.prepare("SELECT 3")]); // batch = 3 statements
+  assert.equal(db.used(), 3); assert.equal(sent, 3);
+  await db.prepare("SELECT 4").first();
+  assert.equal(db.remaining(), 0);
+  // boundary: usable limit reached -> throws, statement NOT executed and NOT counted
+  await assert.rejects(() => db.prepare("SELECT 5").all(), (e) => e instanceof D1BudgetError && isD1Budget(e) && e.code === "d1_query_budget_exhausted");
+  await assert.rejects(() => db.batch([db.prepare("SELECT 6")]), D1BudgetError);
+  assert.equal(sent, 3, "rejected batch never reached D1"); assert.equal(db.used(), 4);
+  // a batch that would cross the boundary is rejected as a whole
+  const db2 = withQueryBudget(spy, 5, { reserve: 0 });
+  await db2.prepare("SELECT 1").first();
+  await assert.rejects(() => db2.batch(Array.from({ length: 5 }, (_, i) => db2.prepare(`SELECT ${i}`))), D1BudgetError);
+  assert.equal(db2.used(), 1);
+  // closing statements use the reserve, and nothing beyond the true limit
+  db.openReserve();
+  await db.prepare("SELECT 7").run(); await db.prepare("SELECT 8").run();
+  await assert.rejects(() => db.prepare("SELECT 9").run(), D1BudgetError);
+  assert.equal(db.used(), 6);
+});
 
 test("live schema: columns of EXISTING equal the verbatim live DDL; immutability triggers and CHECKs are real", async () => {
   const db = createD1({ schema: false }); db.exec(LIVE_SCHEMA_SQL);
@@ -168,7 +192,7 @@ test("provider failure diagnostics: rate-limit details are returned, allow-liste
   const fetchImpl = async (_url, init) => new Response(JSON.stringify({ errors: { rateLimit: "Too many requests. Used KEY-123456", other: "x".repeat(900) }, results: 0, response: [] }),
     { status: 429, headers: { "content-type": "application/json", "retry-after": "30", "x-ratelimit-remaining": "0", "set-cookie": "secret=1", authorization: "nope" } });
   await assert.rejects(providerGet(env, db, "/leagues", { country: "England" }, { fetchImpl }), (e) => {
-    assert.equal(e.code, "provider_error");
+    assert.equal(e.code, "provider_rate_limited"); assert.equal(e.status, 429);
     const p = e.extra.provider;
     assert.equal(p.http_status, 429);
     assert.equal(p.headers["retry-after"], "30");
@@ -178,4 +202,76 @@ test("provider failure diagnostics: rate-limit details are returned, allow-liste
     return true;
   });
   assert.equal((await quotaStatus(db)).total_used, 1);
+});
+
+
+test("D1 shim parameters: plain ?, numbered ?N, repeated ?N, mixed, quotes/comments untouched, run/all/first/batch", async () => {
+  assert.deepEqual(expandParams("SELECT ?1,?2,?1", ["a", "b"]), { sql: "SELECT ?,?,?", values: ["a", "b", "a"] });
+  assert.deepEqual(expandParams("SELECT ?,?", [1, 2]), { sql: "SELECT ?,?", values: [1, 2] });
+  assert.deepEqual(expandParams("SELECT ?2,?", [1, 2, 3]), { sql: "SELECT ?,?", values: [2, 3] }, "plain ? continues after the largest index used");
+  assert.deepEqual(expandParams("SELECT '?1', \"?2\", ?1 -- ?3\n/* ?4 */", ["x"]), { sql: "SELECT '?1', \"?2\", ? -- ?3\n/* ?4 */", values: ["x"] });
+  assert.throws(() => expandParams("SELECT ?3", [1]), RangeError);
+  const db = mk({ schema: false });
+  db.exec("CREATE TABLE t(a TEXT,b INTEGER)");
+  await db.prepare("INSERT INTO t(a,b) VALUES(?1,?2)").bind("x", 1).run();
+  await db.prepare("INSERT INTO t(a,b) VALUES(?,?)").bind("y", 2).run();
+  await db.batch([db.prepare("INSERT INTO t(a,b) VALUES(?2,?1)").bind(3, "z")]);
+  assert.deepEqual((await db.prepare("SELECT a FROM t WHERE b>=?1 OR b=?1+10 ORDER BY b").bind(1).all()).results.map((r) => r.a), ["x", "y", "z"]);
+  assert.equal((await db.prepare("SELECT COUNT(*) n FROM t WHERE a=?1 OR a=?1").bind("x").first()).n, 1);
+  assert.equal(await db.prepare("SELECT b FROM t WHERE a=?1").bind("y").first("b"), 2);
+});
+
+test("provider classification: HTTP 429, 200+errors.rateLimit and daily 'requests' cap are rate limits; token/plan/HTTP 500 errors are not", async () => {
+  const env = { API_FOOTBALL_KEY: "KEY-123456" };
+  const mk2 = (spec) => { const a = makeFakeApi(); a.failAll = spec; return a; };
+  const cases = [
+    [{ status: 429, errors: {} }, true], [{ status: 429, errors: { rateLimit: "x" }, headers: { "retry-after": "12" } }, true],
+    [{ status: 200, errors: { rateLimit: "Too many requests" } }, true], [{ status: 200, errors: { requests: "You have reached the request limit for the day" } }, true],
+    [{ status: 200, errors: ["Too many requests"] }, true],
+    [{ status: 200, errors: { token: "Error/Missing application key" } }, false], [{ status: 200, errors: { plan: "Free plans do not have access to this season" } }, false],
+    [{ status: 500, errors: { server: "boom" } }, false], [{ status: 403, errors: { access: "forbidden" } }, false],
+  ];
+  for (const [spec, limited] of cases) {
+    const db = createD1(), api = mk2(spec), breaker = { tripped: null };
+    await assert.rejects(providerGet(env, db, "/leagues", {}, { fetchImpl: api.fetchImpl, breaker }), (e) => {
+      assert.equal(e.code, limited ? "provider_rate_limited" : "provider_error", JSON.stringify(spec));
+      assert.equal(e.status, limited ? 429 : 502);
+      assert.ok(!JSON.stringify(e.extra).includes("KEY-123456"));
+      return true;
+    });
+    assert.equal(Boolean(breaker.tripped), limited, "breaker trips only for rate limits: " + JSON.stringify(spec));
+  }
+});
+
+test("circuit breaker in the provider: after a trip nothing is fetched, reserved or logged; cache hits stay free; retry-after is reported", async () => {
+  const db = createD1(), api = makeFakeApi({ fixtures: [] }), env = { API_FOOTBALL_KEY: "KEY-123456" }, breaker = { tripped: null };
+  await providerGet(env, db, "/leagues", { country: "England" }, { ttlSec: 600, fetchImpl: api.fetchImpl, breaker });            // warms the cache (1 request)
+  api.failAll = { status: 429, errors: { rateLimit: "Too many requests" }, headers: { "retry-after": "45" } };
+  await assert.rejects(providerGet(env, db, "/fixtures/lineups", { fixture: 1 }, { fetchImpl: api.fetchImpl, breaker }), (e) => e.code === "provider_rate_limited" && e.extra.retry_after_sec === 45 && e.extra.provider.headers["retry-after"] === "45");
+  assert.equal(breaker.tripped.retryAfterSec, 45);
+  const calls = api.calls.length, used = (await quotaStatus(db)).total_used, logs = (await db.prepare("SELECT COUNT(*) n FROM api_usage_logs").first()).n;
+  for (const path of ["/odds", "/injuries", "/fixtures"]) await assert.rejects(providerGet(env, db, path, { fixture: 1 }, { fetchImpl: api.fetchImpl, breaker }), (e) => e.code === "provider_rate_limited" && e.extra.skipped === true);
+  assert.equal(api.calls.length, calls, "no request after the trip");
+  assert.equal((await quotaStatus(db)).total_used, used, "no quota reserved for skipped calls");
+  assert.equal((await db.prepare("SELECT COUNT(*) n FROM api_usage_logs").first()).n, logs, "skipped calls are not logged as API usage");
+  const hit = await providerGet(env, db, "/leagues", { country: "England" }, { ttlSec: 600, fetchImpl: api.fetchImpl, breaker });
+  assert.equal(hit.cache, "HIT");
+  // without a breaker (manual admin calls) behaviour is unchanged: each call goes out
+  api.failAll = null;
+  assert.ok((await providerGet(env, db, "/odds", { fixture: 1 }, { fetchImpl: api.fetchImpl })).body);
+});
+
+
+test("migration 0100 is frozen (already applied live) and 0101 is additive, idempotent and committed == generated", async () => {
+  const m0100 = fs.readFileSync(new URL("../migrations/0100_epicore_v2_additive_tables.sql", import.meta.url), "utf8");
+  assert.equal(m0100, additiveMigrationSql(), "0100 equals its generator output");
+  const m0101 = fs.readFileSync(new URL("../migrations/0101_epicore_v2_stats_attempts.sql", import.meta.url), "utf8");
+  assert.equal(m0101, additiveMigrationSql0101());
+  assert.ok(!/\b(DROP|DELETE|ALTER|UPDATE|INSERT|REPLACE)\b/i.test(m0101.replace(/^--.*$/gm, "")), "0101 only creates");
+  const db = createD1({ schema: false });
+  db.exec(LIVE_SCHEMA_SQL); db.exec(additiveMigrationSql());                      // the live DB state today
+  db.exec("INSERT INTO match_team_stats(id,match_id,team_id,corners) VALUES('x','m','t',7)");
+  db.exec(m0101); db.exec(m0101);                                                  // applying twice is harmless
+  for (const t of Object.keys(ADDITIVE_0101)) assert.ok(await db.prepare(`SELECT 1 FROM ${t} LIMIT 1`).all(), t);
+  assert.equal((await db.prepare("SELECT corners c FROM match_team_stats").first()).c, 7, "existing data untouched");
 });

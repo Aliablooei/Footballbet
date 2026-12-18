@@ -4,9 +4,12 @@
   "layout": {
     "public/": "frontend (GitHub Pages) - copy CONTENTS to the repo/Pages root; edit public/config.js for the Worker URL",
     "worker/": "Cloudflare Worker + tests + scripts",
-    "worker/migrations/": "0100 additive migration ONLY (idempotent CREATE IF NOT EXISTS)",
+    "worker/migrations/": "0100 (frozen, already applied live) + 0101 (additive, NOT yet applied; owner approval required) - idempotent CREATE IF NOT EXISTS only",
     "worker/migrations_legacy/": "old V2 migrations 0001/0002 - DO NOT run on the live DB",
-    "docs/": "guides"
+    "docs/": "guides",
+    ".github/workflows/": "manual-only (workflow_dispatch) workflows: migration 0101, pages deploy, read-only D1 Time Travel check (no bookmark in the public log). The 0100 re-run and D1 restore workflows were intentionally removed. Cloudflare workflows need repository variable CLOUDFLARE_ACCOUNT_ID and secret CLOUDFLARE_API_TOKEN. None have been run against the live account.",
+    "worker/scripts/d1-export-termux.sh": "Termux-compatible full D1 SQL export via REST API (token read silently; not tested live)",
+    "docs/GO-LIVE-CHECKLIST.md": "19-step go-live checklist; docs/FINAL-AUDIT-REPORT.md = final three-level report"
   },
   "secrets_included": false
 }

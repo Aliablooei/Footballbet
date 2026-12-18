@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createD1 } from "./helpers/d1.js";
 import { makeFakeApi, fx, lineupFor, oddsFor, historyFixtures } from "./helpers/fakeApi.js";
-import { handle } from "../src/api.js";
+import { handle, performance as perfOf } from "../src/api.js";
+import { expectedColumns } from "../schema/expected-schema.js";
 import * as repo from "../src/db/repo.js";
 import { analyzeOne } from "../src/jobs/analysis.js";
 import { MODEL_CONFIG } from "../src/engine/model.js";
@@ -120,11 +121,34 @@ test("lineup scan via admin never starts analysis; run-analysis refuses without 
   assert.equal(det.json.match.lineups_confirmed, true); assert.equal(det.json.predictions.length, 13);
   assert.ok(det.json.lineups.teams.length === 2 && det.json.analysis.model_version === "epicore-poisson-1.0.0" && det.json.odds_captured_at);
   assert.equal((await a.call("GET", "/api/matches/does-not-exist", { token: null })).status, 404);
+  // Signal and Value Bet are separate objects in the API
+  assert.ok(det.json.predictions.every((p) => "value_bet" in p && p.value_bet && typeof p.value_bet.isValue === "boolean" && Array.isArray(p.value_bet.blockedBy)));
+  const home = det.json.predictions.find((p) => p.market === "1X2" && p.selection === "HOME");
+  assert.equal(home.value_bet.marketOdds, 1.55); assert.ok(home.value_bet.overround > 1 && home.value_bet.overround < 1.15);
+  assert.equal(home.value_bet.ev, Math.round((home.probability * 1.55 - 1) * 1e4) / 1e4);
+  assert.equal(home.value_bet.isValue, home.value_bet.ev >= 0.03, "value bet follows EV only");
+  const noOddsPred = det.json.predictions.find((p) => p.market === "TOTAL_GOALS" && p.selection === "OVER_1.5");
+  assert.equal(noOddsPred.value_bet.isValue, false); assert.ok(noOddsPred.value_bet.blockedBy.includes("no_market_odds"));
+  const vbs = await a.call("GET", "/api/value-bets", { token: null });
+  assert.equal(vbs.status, 200); assert.ok(Array.isArray(vbs.json.value_bets));
+  assert.equal(vbs.json.value_bets.length, det.json.predictions.filter((p) => p.value_bet.isValue).length);
+  assert.ok(vbs.json.value_bets.every((v) => v.value_bet.isValue && v.value_bet.ev >= vbs.json.min_edge && "signal" in v));
+  const perf0 = await a.call("GET", "/api/performance", { token: null });
+  assert.equal(perf0.json.valueBets.bets, 0); assert.equal(perf0.json.valueBets.roi, null); assert.equal(perf0.json.valueBets.note, "no_settled_value_bets");
   const perf = await a.call("GET", "/api/performance", { token: null });
   assert.equal(perf.json.live.evaluatedPredictions, 0);
   assert.ok(perf.json.notice);
   const meta = await a.call("GET", "/api/meta", { token: null });
+  assert.equal(meta.json.model.valueBet.minEdge, 0.03); assert.ok(meta.json.model.concepts.includes("Value Bet"));
   assert.equal(meta.json.model.thresholds.signal, 70); assert.equal(meta.json.model.thresholds.levelA, 85);
+  const mid = det.json.match.id;
+  // after a real result is recorded, settled value bets feed the statistics (real odds only)
+  a.db.exec(`INSERT INTO match_results(id,match_id,home_score,away_score,result_status,source,recorded_at,created_at) VALUES('r1','${mid}',2,0,'FT','api-football','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`);
+  const settledVb = await repo.valueBetOutcomes(a.db);
+  assert.equal(settledVb.length, vbs.json.value_bets.filter((v) => ["1X2", "BTTS", "TOTAL_GOALS"].includes(v.market)).length);
+  assert.ok(settledVb.every((r) => r.odds > 1 && typeof r.won === "boolean"));
+  const perf1 = await a.call("GET", "/api/performance", { token: null });
+  assert.equal(perf1.json.valueBets.bets, settledVb.length);
 });
 
 test("signal listing filters/sorting/history on stored signals (rows persisted through the real persistAnalysis path)", async () => {
@@ -204,4 +228,35 @@ test("provider failure surfaces as a clean 502 without leaking the API key", asy
   const noKey = { ...a.env, API_FOOTBALL_KEY: undefined };
   const res = await handle(new Request("https://api.test/admin/sync-leagues", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` }, body: "{}" }), noKey, {}, {});
   assert.equal(res.status, 503);
+});
+
+
+test("schema-check: a non-TEXT primary key makes the overall result NOT ok", async () => {
+  const a = app();
+  assert.equal((await a.call("GET", "/admin/schema-check")).json.ok, true);
+  const cols = expectedColumns("cron_runs");
+  a.db.exec("DROP TABLE cron_runs");
+  a.db.exec(`CREATE TABLE cron_runs(${cols.map((c) => (c === "id" ? "id INTEGER PRIMARY KEY" : c)).join(",")})`);
+  const r = (await a.call("GET", "/admin/schema-check")).json;
+  assert.equal(r.tables.cron_runs.pk_not_text, true);
+  assert.deepEqual(r.tables.cron_runs.missing_columns, []);
+  assert.equal(r.ok, false, "pk_not_text alone must fail the check");
+});
+
+test("performance: evaluatedPredictions counts only settleable predictions; corners without complete data are excluded; CLV stays null", () => {
+  const base = { home_score: 2, away_score: 1, probability: 0.6, signal_level: null, market_odds: null };
+  const rows = [
+    { ...base, market: "1X2", selection: "HOME", corner_rows: 0, corners_total: null },
+    { ...base, market: "TOTAL_GOALS", selection: "OVER_2.5", corner_rows: 0, corners_total: null },
+    { ...base, market: "TOTAL_CORNERS", selection: "OVER_9.5", corner_rows: 0, corners_total: null },  // no corner data
+    { ...base, market: "TOTAL_CORNERS", selection: "OVER_9.5", corner_rows: 1, corners_total: 7 },     // only one team -> not valid
+    { ...base, market: "TOTAL_CORNERS", selection: "OVER_9.5", corner_rows: 2, corners_total: 11 },    // complete
+  ];
+  const p = perfOf(rows);
+  assert.equal(p.storedPredictionsWithResult, 5);
+  assert.equal(p.evaluatedPredictions, 3);
+  assert.equal(p.notEvaluable, 2);
+  assert.equal(p.markets.TOTAL_CORNERS.n, 1);
+  assert.equal(Object.values(p.markets).reduce((s, m) => s + m.n, 0), p.evaluatedPredictions);
+  assert.equal(p.clv.value, null);
 });

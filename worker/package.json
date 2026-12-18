@@ -9,5 +9,11 @@
     "backtest": "node --experimental-sqlite --no-warnings scripts/backtest-cli.js",
     "deploy": "wrangler deploy",
     "test:ui": "node test/ui/ui.test.cjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.0"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

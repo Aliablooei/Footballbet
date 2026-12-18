@@ -25,8 +25,11 @@ const weights = (len, decay) => Array.from({ length: len }, (_, i) => Math.exp(-
 export function teamStrength(hist, base, venueIsHome, cfg = RATING_CFG) {
   const h = hist.slice(0, cfg.maxHistory);
   const w = weights(h.length, cfg.decay);
-  const att = (x) => x.gf / (x.isHome ? base.home : base.away);
-  const def = (x) => x.ga / (x.isHome ? base.away : base.home);
+  // EXPERIMENTAL (off unless cfg.opponentAdjust): rows may carry opponent-adjusted observations (adjAtt/adjDef), computed from
+  // the opponent's strength as known BEFORE that match. The production model does not enable this (see engine/experiments.js).
+  const adj = cfg.opponentAdjust === true;
+  const att = (x) => (adj && x.adjAtt != null ? x.adjAtt : x.gf / (x.isHome ? base.home : base.away));
+  const def = (x) => (adj && x.adjDef != null ? x.adjDef : x.ga / (x.isHome ? base.away : base.home));
   const agg = (rows, ws, f, prior, k) => (rows.reduce((s, x, i) => s + ws[i] * f(x), 0) + k * prior) / (ws.reduce((s, v) => s + v, 0) + k);
   const attAll = agg(h, w, att, 1, cfg.kAll);
   const defAll = agg(h, w, def, 1, cfg.kAll);

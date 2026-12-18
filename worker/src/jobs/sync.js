@@ -38,12 +38,15 @@ export async function resolveDefaultCompetitions(db) {
   return { matched, unmatched };
 }
 
-export async function syncCompetitionFixtures(env, db, comp, { season, kind = "auto", force = false, fetchImpl } = {}) {
+export async function syncCompetitionFixtures(env, db, comp, { season, kind = "auto", force = false, fetchImpl, breaker = null, hadBackoff = false } = {}) {
   const s = season ?? comp.season;
   if (!s) throw new HttpError(409, "season_unknown", "No current season known for this competition; run sync-leagues first or pass a season");
-  const provider = createProvider(env, db, { kind, fetchImpl });
+  const provider = createProvider(env, db, { kind, fetchImpl, breaker });
   const fixtures = (await provider.seasonFixtures({ league: comp.provider_id, season: s }, { force })).filter((f) => f.competition.providerId === String(comp.provider_id));
   const r = await repo.upsertFixtures(db, fixtures);
   await repo.setSetting(db, `last_sync:${comp.id}`, nowIso(), "last successful fixtures sync");
+  // A success clears any failure backoff. The scheduler passes hadBackoff (it already loaded the entries, so a healthy
+  // competition costs no extra query); a manual run always clears.
+  if (hadBackoff || kind === "manual") await repo.clearSyncBackoff(db, comp.id);
   return { competition: comp.id, season: s, ...r };
 }

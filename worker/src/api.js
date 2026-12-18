@@ -6,12 +6,13 @@ import { MODEL_CONFIG, MODEL_VERSION_ID } from "./engine/model.js";
 import { settle } from "./engine/outcome.js";
 import * as M from "./engine/metrics.js";
 import { runBacktest } from "./engine/backtest.js";
+import { valueConfig } from "./jobs/analysis.js";
 import { syncLeagues, resolveDefaultCompetitions, syncCompetitionFixtures, TARGET_COMPETITIONS } from "./jobs/sync.js";
 import { scanLineups } from "./jobs/lineups.js";
 import { analyzeOne } from "./jobs/analysis.js";
 import { runTick } from "./jobs/scheduler.js";
 import { updateResults, evaluateSignals } from "./jobs/results.js";
-import { EXISTING, ADDITIVE, expectedColumns } from "../schema/expected-schema.js";
+import { EXISTING, ADDITIVE_ALL as ADDITIVE, expectedColumns } from "../schema/expected-schema.js";
 
 const ID_RE = /^[A-Za-z0-9:_.\-]{1,80}$/;
 const need = (cond, msg) => { if (!cond) throw new HttpError(400, "invalid_input", msg); };
@@ -33,11 +34,13 @@ async function body(request) {
   try { const t = await request.text(); return t ? JSON.parse(t) : {}; } catch { throw new HttpError(400, "invalid_json", "Body must be JSON"); }
 }
 
-function performance(rows) {
+export function performance(rows) {
+  let settled = 0;
   const by = {}, levels = { A: { n: 0, hits: 0, roi: [] }, B: { n: 0, hits: 0, roi: [] } };
   for (const r of rows) {
     const won = settle(r.market, r.selection, r.home_score, r.away_score, r.corner_rows >= 2 ? r.corners_total : null);
-    if (won == null) continue;
+    if (won == null) continue; // e.g. corner predictions without complete corner data are NOT evaluable
+    settled++;
     (by[r.market] ||= []).push({ p: r.probability, y: won ? 1 : 0 });
     if (r.signal_level && levels[r.signal_level]) { levels[r.signal_level].n++; levels[r.signal_level].hits += won ? 1 : 0; if (r.market_odds > 1) levels[r.signal_level].roi.push({ odds: r.market_odds, won }); }
   }
@@ -46,10 +49,10 @@ function performance(rows) {
     reliable: items.length >= 300, note: items.length >= 300 ? null : "sample_too_small",
   }]));
   const lv = (x) => ({ n: x.n, hitRate: x.n ? x.hits / x.n : null, roi: M.roi(x.roi), reliable: x.n >= 100 });
-  return { evaluatedPredictions: rows.length, markets, signals: { A: lv(levels.A), B: lv(levels.B) }, clv: { value: null, note: "closing_odds_not_collected" } };
+  return { evaluatedPredictions: settled, storedPredictionsWithResult: rows.length, notEvaluable: rows.length - settled, markets, signals: { A: lv(levels.A), B: lv(levels.B) }, clv: { value: null, note: "closing_odds_not_collected" } };
 }
 
-async function schemaCheck(db) {
+export async function schemaCheck(db) {
   const tables = {};
   let ok = true;
   for (const t of [...Object.keys(EXISTING), ...Object.keys(ADDITIVE)]) {
@@ -59,8 +62,9 @@ async function schemaCheck(db) {
     const pk = cols.find((c) => c.pk === 1);
     const exists = cols.length > 0;
     const isNew = t in ADDITIVE;
-    if (!exists || missing.length) ok = false;
-    tables[t] = { exists, additive_table: isNew, missing_columns: missing, extra_columns: extra, primary_key: pk ? `${pk.name} ${pk.type}` : null, pk_not_text: !!pk && !/text|char|clob/i.test(pk.type || "") };
+    const pkNotText = !!pk && !/text|char|clob/i.test(pk.type || "");
+    if (!exists || missing.length || pkNotText) ok = false;
+    tables[t] = { exists, additive_table: isNew, missing_columns: missing, extra_columns: extra, primary_key: pk ? `${pk.name} ${pk.type}` : null, pk_not_text: pkNotText };
   }
   return { ok, note: "Read-only check against the specification-derived expected schema. 'extra_columns' are harmless; 'missing_columns' or pk_not_text need attention in src/db/repo.js.", tables };
 }
@@ -95,7 +99,7 @@ async function route(request, url, path, env, ctx, deps) {
     const dbOk = await db.prepare("SELECT 1 AS ok").first().then(() => true).catch(() => false);
     return json({ status: "ok", service: "EPICORE API", version: "2.0.0", database: dbOk, football_api: !!env.API_FOOTBALL_KEY, football_api_note: "configured != verified; check /admin/status", at: nowIso() });
   }
-  if (path === "/api/meta" && GET) return json({ model: { id: MODEL_VERSION_ID, description: MODEL_CONFIG.description, weights: MODEL_CONFIG.weights, thresholds: MODEL_CONFIG.thresholds, minHistoryForSignal: MODEL_CONFIG.minHistoryForSignal, minFairOddsForSignal: MODEL_CONFIG.minFairOddsForSignal, absenceTreatment: MODEL_CONFIG.absenceTreatment }, markets: ["1X2", "TOTAL_GOALS", "BTTS", "TOTAL_CORNERS"], quotaLimits: LIMITS });
+  if (path === "/api/meta" && GET) return json({ model: { id: MODEL_VERSION_ID, description: MODEL_CONFIG.description, weights: MODEL_CONFIG.weights, thresholds: MODEL_CONFIG.thresholds, minHistoryForSignal: MODEL_CONFIG.minHistoryForSignal, minFairOddsForSignal: MODEL_CONFIG.minFairOddsForSignal, absenceTreatment: MODEL_CONFIG.absenceTreatment, concepts: MODEL_CONFIG.concepts, valueBet: valueConfig(env).valueBet }, markets: ["1X2", "TOTAL_GOALS", "BTTS", "TOTAL_CORNERS"], quotaLimits: LIMITS });
   if (path === "/api/competitions" && GET) return json({ competitions: await repo.listCompetitions(db, { activeOnly: q("all") !== "1" }) });
   if (path === "/api/countries" && GET) return json({ countries: await repo.listCountries(db) });
   if ((path === "/api/matches" || path === "/db/matches") && GET) {
@@ -113,6 +117,7 @@ async function route(request, url, path, env, ctx, deps) {
     const ev = q("evaluated");
     return json({ signals: await repo.listSignals(db, { from: optIso(q("from"), "from"), to: optIso(q("to"), "to"), market: optId(q("market"), "market"), level: ["A", "B"].includes(q("level")) ? q("level") : null, competition: optId(q("competition"), "competition"), country: optText(q("country"), "country"), q: optText(q("q"), "q", 60), sort: q("sort"), evaluated: ev === "1" ? true : ev === "0" ? false : undefined, limit: optInt(q("limit"), "limit", 1, 300) }) });
   }
+  if (path === "/api/value-bets" && GET) return json({ concept: "Value Bet = EV (probability x real market odds - 1) >= minEdge; independent of Signal.", min_edge: valueConfig(env).valueBet.minEdge, value_bets: await repo.listValueBets(db, { from: nowIso(), limit: optInt(q("limit"), "limit", 1, 300) }) });
   if (path === "/api/ranking" && GET) return json({ signals: await repo.listSignals(db, { from: nowIso(), evaluated: false, sort: "score", limit: 30 }) });
   if (path === "/api/signals/history" && GET) return json({ signals: await repo.listSignals(db, { to: nowIso(), sort: "time_desc", market: optId(q("market"), "market"), level: ["A", "B"].includes(q("level")) ? q("level") : null, competition: optId(q("competition"), "competition"), limit: optInt(q("limit"), "limit", 1, 300) ?? 150 }) });
   if (path === "/api/performance" && GET) {
@@ -120,7 +125,8 @@ async function route(request, url, path, env, ctx, deps) {
     const bt = await repo.latestBacktest(db);
     let backtest = null;
     try { backtest = bt ? { id: bt.id, created_at: bt.created_at, reliable: !!bt.reliable, notes: bt.notes, metrics: JSON.parse(bt.metrics_json) } : null; } catch { backtest = null; }
-    return json({ live: performance(rows), backtest, notice: "Live metrics come only from stored predictions with recorded real results. Small samples are flagged and not reliable." });
+    const vbs = M.valueBetStats(await repo.valueBetOutcomes(db, { limit: 1000 }));
+    return json({ live: performance(rows), valueBets: { ...vbs, note: vbs.bets ? "Odds are the real market medians recorded at analysis time; closing odds are not collected, so CLV is null." : "no_settled_value_bets" }, backtest, notice: "Live metrics come only from stored predictions with recorded real results. Small samples are flagged and not reliable." });
   }
 
   // ---------------------------------------------------------------- admin
