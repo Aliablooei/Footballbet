@@ -13,13 +13,6 @@ migrations_dir = "migrations"
 enabled = true
 head_sampling_rate = 1
 
-[previews]
-# Workers Builds runs `npx wrangler preview` for NON-production branches (pull request builds) and that command refuses to
-# run without a previews block. Previews do NOT inherit production settings (Cloudflare docs: workers/previews/configuration),
-# so this deliberately EMPTY block makes an inert preview: it has no D1 binding, no vars and no secrets.
-# NEVER copy [[d1_databases]] (the production database id) into this block: Previews sharing a database_id share its rows.
-# Cron Triggers and routes target production only; production `wrangler deploy` does not use this block.
-
 [triggers]
 # Every 5 minutes: lineup checks run at kickoff -60/-40/-25 min, so the tick must be frequent.
 # Each tick is cheap: it makes ZERO API calls unless something is due, and all calls go through the atomic quota (80 auto / 90 total per UTC day).
