@@ -17,16 +17,8 @@ jobs:
           CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          if [ -z "$CF_ACCOUNT_ID" ]; then
-            echo "::error::CLOUDFLARE_ACCOUNT_ID is missing."
-            exit 1
-          fi
-
-          if [ -z "$CF_API_TOKEN" ]; then
-            echo "::error::CLOUDFLARE_API_TOKEN is missing."
-            exit 1
-          fi
-
+          test -n "$CF_ACCOUNT_ID" || exit 1
+          test -n "$CF_API_TOKEN" || exit 1
           echo "Cloudflare configuration detected."
 
       - name: Checkout repository
@@ -37,7 +29,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Inspect D1 tables
+      - name: Read-only quota and usage diagnostics
         working-directory: worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -45,11 +37,15 @@ jobs:
         run: |
           set +x
 
-          echo "=== D1 TABLES ==="
+          echo "=== DAILY QUOTA SCHEMA ==="
+          npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "PRAGMA table_info(api_quota_daily);"
 
-          npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
+          echo "=== TASK QUOTA SCHEMA ==="
+          npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "PRAGMA table_info(api_quota_task_daily);"
 
-          echo "=== API USAGE LOG COLUMNS ==="
+          echo "=== TODAY USAGE SUMMARY UTC ==="
+          npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "SELECT substr(requested_at,1,10) AS day,provider,endpoint,cache_status,response_status,COUNT(*) AS log_rows,SUM(COALESCE(response_count,0)) AS response_count_sum,MIN(requested_at) AS first_seen,MAX(requested_at) AS last_seen FROM api_usage_logs WHERE substr(requested_at,1,10)=date('now') GROUP BY day,provider,endpoint,cache_status,response_status ORDER BY log_rows DESC;"
 
-          npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "PRAGMA table_info(api_usage_logs);"
+          echo "=== TODAY ALL USAGE ROWS UTC ==="
+          npx --yes wrangler@4.173.1 d1 execute epicore-db --remote --command "SELECT id,provider,endpoint,response_status,cache_status,response_count,requested_at FROM api_usage_logs WHERE substr(requested_at,1,10)=date('now') ORDER BY requested_at,id;"
           
